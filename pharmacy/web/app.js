@@ -55,6 +55,9 @@ function add(el, ...children) {
   return el;
 }
 function put(el, ...children) { el.replaceChildren(); return add(el, ...children); }
+function disclosure(title, ...children) {
+  return h("details", {}, h("summary", {}, title), ...children);
+}
 const money = (c) => (c === null || c === undefined) ? "" : `$${(c / 100).toFixed(2)}`;
 const dt = (s) => s ? new Date(s).toLocaleString() : "";
 const d = (s) => s ? String(s).slice(0, 10) : "";
@@ -128,9 +131,16 @@ async function renderLogin(message) {
     field("Username", input("username", { autocomplete: "username", required: true, autofocus: true })),
     field("Password", input("password", { type: "password", autocomplete: "current-password", required: true })),
     h("button", { class: "primary", type: "submit" }, "Sign in"));
-  const slot = h("div", { class: "flash-slot" }, message ? h("div", { class: "flash error" }, message) : null);
-  const demo = h("div", { class: "demo muted" });
-  const box = h("div", { class: "login" }, h("h1", {}, "Pharmacy Management"), slot, form, demo);
+  const slot = h("div", { class: "flash-slot", role: "status" },
+    message ? h("div", { class: "flash error" }, message) : null);
+  const demo = h("div", { class: "demo" });
+  const box = h("main", { class: "login" },
+    h("div", { class: "login-brand" },
+      h("span", { class: "login-mark", "aria-hidden": "true" }),
+      h("h1", {}, "Pharmacy Management"),
+      h("div", { class: "login-art", "aria-hidden": "true" })),
+    h("section", { class: "login-panel", "aria-labelledby": "signin-title" },
+      h("h2", { id: "signin-title" }, "Sign in"), slot, form, demo));
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const { username, password } = formData(form);
@@ -146,10 +156,12 @@ async function renderLogin(message) {
   try {
     const accounts = await GET("/api/demo-accounts");
     if (accounts.length) {
-      add(demo, "Demo accounts: ", h("br"),
-        accounts.map((a) => h("button", { type: "button", onclick: () => {
-          form.username.value = a.username; form.password.value = a.password; form.requestSubmit();
-        } }, a.label)));
+      add(demo, h("h3", {}, "Demo accounts"),
+        h("div", { class: "demo-accounts" }, accounts.map((a) => h("button", { type: "button", onclick: () => {
+          form.elements.namedItem("username").value = a.username;
+          form.elements.namedItem("password").value = a.password;
+          form.requestSubmit();
+        } }, a.label))));
     }
   } catch { /* demo accounts are optional */ }
 }
@@ -159,6 +171,23 @@ async function boot() {
   try { state.me = await GET("/api/me"); renderShell(); } catch { /* logout() already shown */ }
 }
 
+const TASK_LABELS = {
+  access: ["Users & access", "Manage user accounts and roles"],
+  patients: ["Patients & prescribers", "Find and update profiles"],
+  patient_record: ["Patient records", "Allergies and medication history"],
+  workflow: ["Prescriptions", "Enter prescriptions and track their progress"],
+  verification: ["Verify prescriptions", "Review prescriptions and clinical alerts"],
+  alert_form: ["Resolve an alert", "Record the decision and reason"],
+  receive: ["Receive stock", "Scan or enter a lot and expiry date"],
+  reorder: ["Reorder suggestions", "See what is running low and draft an order"],
+  purchase_orders: ["Purchase orders", "Review orders and track deliveries"],
+  orders: ["Orders awaiting payment", "Collect payment for dispensed prescriptions"],
+  sales: ["Over-the-counter sales", "Record payments for over-the-counter items"],
+  receipts: ["Receipts", "Find and view receipts"],
+  notifications: ["Notifications", "Choose how the pharmacy contacts you"],
+  consent: ["Communication consent", "Review the policy and manage consent"],
+};
+
 function renderShell() {
   const me = state.me;
   const tasks = me.dashboard;
@@ -166,10 +195,14 @@ function renderShell() {
   const main = h("section", { class: "main" });
   const home = h("nav", { class: "home" },
     h("h1", {}, `Welcome, ${me.user.display_name}`),
-    tasks.length ? tasks.map((t) => h("button", {
-      class: `tile ${t.key === state.task ? "active" : ""}`, title: t.description,
-      onclick: () => { state.task = t.key; store.set("task", t.key); renderShell(); },
-    }, t.label, h("small", {}, t.description))) : h("p", { class: "muted" }, "No tasks are assigned to your account."));
+    tasks.length ? tasks.map((t) => {
+      const [title, description] = TASK_LABELS[t.key] || [t.label, t.description];
+      return h("button", {
+        class: `tile ${t.key === state.task ? "active" : ""}`,
+        "aria-current": t.key === state.task ? "page" : null,
+        onclick: () => { state.task = t.key; store.set("task", t.key); renderShell(); },
+      }, title, h("small", {}, description));
+    }) : h("p", { class: "muted" }, "No tasks are assigned to your account."));
   put(root(), 
     h("header", { class: "topbar" },
       h("strong", {}, "Pharmacy Management"), h("span", { class: "spacer" }),
@@ -200,16 +233,27 @@ VIEWS.access = async (el, refresh) => {
   const [users, catalog] = await Promise.all([GET("/api/users"), GET("/api/permissions")]);
   const panel = () => el.closest(".main");
   const roles = Object.keys(catalog.roles);
+  const addRole = select("role", roles);
   const addForm = h("form", { class: "form" },
     field("Username", input("username", { required: true })),
     field("Display name", input("display_name", { required: true })),
-    field("Role", select("role", roles)),
-    field("Temporary password", input("password", { type: "password", minlength: 8, required: true })),
+    field("Role", addRole),
+    field("Password (at least 8 characters)", input("password", { type: "password", minlength: 8, required: true })),
     field("Patient id (patient accounts only)", input("patient_id", { placeholder: "PAT-…" })),
-    h("button", { class: "primary", type: "submit" }, "Add Member"));
+    h("button", { class: "primary", type: "submit" }, "Create account"));
+  const patientId = addForm.elements.namedItem("patient_id");
+  const showPatientId = () => {
+    patientId.disabled = addRole.value !== "PATIENT";
+    patientId.required = !patientId.disabled;
+    patientId.closest("label").hidden = patientId.disabled;
+  };
+  addRole.addEventListener("change", showPatientId);
+  showPatientId();
   addForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    await quiet(act(panel(), () => POST("/api/users", formData(addForm)), (u) => `Added ${u.username}`).then(refresh));
+    const data = formData(addForm);
+    if (data.role !== "PATIENT") data.patient_id = null;
+    await quiet(act(panel(), () => POST("/api/users", data), (u) => `Added ${u.username}`).then(refresh));
   });
 
   const rows = users.map((u) => {
@@ -218,29 +262,32 @@ VIEWS.access = async (el, refresh) => {
     return { u, roleSel, permSel };
   });
   add(el, 
-    h("h2", {}, "Access Control"),
-    h("p", { class: "muted small" }, "Deactivating keeps the account's history in the audit log. Role changes reset individual overrides."),
+    h("h2", {}, "Users & access"),
+    disclosure("Add user", addForm),
     table([
       { title: "User", render: ({ u }) => [h("div", {}, u.display_name), h("div", { class: "muted small mono" }, u.username)] },
       { title: "Status", render: ({ u }) => u.active ? "Active" : badge("Deactivated", "HIGH") },
-      { title: "Role", render: ({ u, roleSel }) => h("div", { class: "row" }, roleSel,
-        h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/role`, { role: roleSel.value }), "Role updated").then(refresh)) }, "Modify Roles")) },
-      { title: "Overrides", render: ({ u }) => [
-        u.granted_permissions.map((p) => h("div", { class: "small" }, `+ ${p}`)),
-        u.revoked_permissions.map((p) => h("div", { class: "small muted" }, `− ${p}`))] },
-      { title: "Permission", render: ({ u, permSel }) => h("div", { class: "row" }, permSel,
-        h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/permissions`, { action: "grant", permission: permSel.value }), "Granted").then(refresh)) }, "Grant"),
-        h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/permissions`, { action: "revoke", permission: permSel.value }), "Revoked").then(refresh)) }, "Revoke")) },
-      { title: "", render: ({ u }) => h("div", { class: "row" },
-        u.active
-          ? h("button", { class: "danger", onclick: () => { if (confirm(`Deactivate ${u.username}?`)) quiet(act(panel(), () => POST(`/api/users/${u.id}/deactivate`), "Deactivated").then(refresh)); } }, "Delete User")
-          : h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/reactivate`), "Reactivated").then(refresh)) }, "Reactivate"),
-        h("button", { onclick: () => { const pw = prompt(`New password for ${u.username} (8+ characters)`); if (pw) quiet(act(panel(), () => POST(`/api/users/${u.id}/password`, { password: pw }), "Password reset")); } }, "Reset password")) },
+      { title: "Role", render: ({ u }) => label(u.role) },
+      { title: "", render: ({ u, roleSel, permSel }) => disclosure("Manage account",
+        h("p", { class: "muted small" }, "Changing roles resets this user's custom permissions."),
+        h("div", { class: "row" }, field("Role", roleSel),
+          h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/role`, { role: roleSel.value }), "Role updated").then(refresh)) }, "Save role")),
+        h("h3", {}, "Custom permissions"),
+        u.granted_permissions.map((p) => h("div", { class: "small" }, `Granted: ${p}`)),
+        u.revoked_permissions.map((p) => h("div", { class: "small muted" }, `Revoked: ${p}`)),
+        h("div", { class: "row" }, field("Permission", permSel),
+          h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/permissions`, { action: "grant", permission: permSel.value }), "Granted").then(refresh)) }, "Grant"),
+          h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/permissions`, { action: "revoke", permission: permSel.value }), "Revoked").then(refresh)) }, "Revoke")),
+        h("h3", {}, "Account actions"),
+        h("div", { class: "row" },
+          u.active
+            ? h("button", { class: "danger", onclick: () => { if (confirm(`Deactivate ${u.username}? Their audit history will be kept.`)) quiet(act(panel(), () => POST(`/api/users/${u.id}/deactivate`), "Deactivated").then(refresh)); } }, "Deactivate")
+            : h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/reactivate`), "Reactivated").then(refresh)) }, "Reactivate"),
+          h("button", { onclick: () => { const pw = prompt(`New password for ${u.username} (8+ characters)`); if (pw) quiet(act(panel(), () => POST(`/api/users/${u.id}/password`, { password: pw }), "Password reset")); } }, "Reset password"))) },
     ], rows),
-    h("h3", {}, "Add Member"), addForm,
-    h("h3", {}, "Role defaults"),
-    table([{ title: "Role", render: (r) => label(r[0]) }, { title: "Permissions", render: (r) => r[1].join(", ") }],
-      Object.entries(catalog.roles)));
+    disclosure("Default permissions by role",
+      table([{ title: "Role", render: (r) => label(r[0]) }, { title: "Permissions", render: (r) => r[1].join(", ") }],
+        Object.entries(catalog.roles))));
 };
 
 // ------------------------------------------------- patients (US2.1)
@@ -293,7 +340,7 @@ VIEWS.patients = async (el, refresh) => {
         { title: "Reaction", render: (a) => a.reaction },
         { title: "Severity", render: (a) => badge(a.severity, { SEVERE: "HIGH", MODERATE: "MODERATE", MILD: "LOW" }[a.severity]) },
         { title: "", render: (a) => h("button", { class: "danger", onclick: () => quiet(act(panel(), () => DEL(`/api/patients/${id}/allergies/${encodeURIComponent(a.substance)}`), "Allergy removed").then(() => showPatient(id))) }, "Remove") },
-      ], p.allergies, "No known allergies recorded."), allergyForm));
+      ], p.allergies, "No known allergies recorded."), disclosure("Add allergy", allergyForm)));
   }
   search.addEventListener("input", () => quiet(runSearch()));
 
@@ -314,14 +361,14 @@ VIEWS.patients = async (el, refresh) => {
     await quiet(act(panel(), () => POST("/api/prescribers", formData(prescriberForm)), "Prescriber added").then(refresh));
   });
 
-  add(el, h("h2", {}, "Patients and prescribers"), search, results, detail,
-    h("h3", {}, "New patient"), newForm,
-    h("h3", {}, "Prescribers"),
-    table([
-      { title: "Name", render: (p) => p.name }, { title: "Licence", render: (p) => h("span", { class: "mono" }, p.license_number) },
-      { title: "Specialty", render: (p) => p.specialty }, { title: "Clinic", render: (p) => p.clinic }, { title: "Phone", render: (p) => p.phone },
-    ], prescribers),
-    prescriberForm);
+  add(el, h("h2", {}, "Patients & prescribers"), search, results, detail,
+    disclosure("Add patient", newForm),
+    disclosure("Prescribers",
+      table([
+        { title: "Name", render: (p) => p.name }, { title: "Licence", render: (p) => h("span", { class: "mono" }, p.license_number) },
+        { title: "Specialty", render: (p) => p.specialty }, { title: "Clinic", render: (p) => p.clinic }, { title: "Phone", render: (p) => p.phone },
+      ], prescribers),
+      disclosure("Add prescriber", prescriberForm)));
   await runSearch();
 };
 
@@ -358,7 +405,7 @@ VIEWS.patient_record = async (el) => {
       ], c.medication_history, "No prescriptions on file.")));
   }
   search.addEventListener("input", () => quiet(runSearch()));
-  add(el, h("h2", {}, "Search Patient Record"), h("p", { class: "muted small" }, "Each view of a clinical record is written to the audit log."), search, results, out);
+  add(el, h("h2", {}, "Patient records"), h("p", { class: "muted small" }, "Each view of a clinical record is written to the audit log."), search, results, out);
   await runSearch();
 };
 
@@ -421,7 +468,7 @@ VIEWS.workflow = async (el, refresh) => {
     await quiet(act(panel(), () => POST("/api/prescriptions", data), (rx) => `Created ${rx.id} (received)`).then(() => { form.reset(); load(); }));
   });
 
-  add(el, h("h2", {}, "Workflow management"),
+  add(el, h("h2", {}, "Prescriptions"),
     h("p", { class: "muted small" }, "Received → Data entered → Awaiting verification → Verified (pharmacist) → Dispensed → Picked up (after payment)."),
     h("details", {}, h("summary", {}, "Enter a new prescription"), form),
     h("div", { class: "row" }, "Show:", filter), list);
@@ -452,7 +499,7 @@ function alertCard(panel, a, onResolved, guidance) {
 VIEWS.verification = async (el, refresh) => {
   const panel = () => el.closest(".main");
   const [queue, guidance] = await Promise.all([GET("/api/verification-queue"), GET("/api/alerts/guidance")]);
-  add(el, h("h2", {}, "Verification and alerts"),
+  add(el, h("h2", {}, "Verify prescriptions"),
     h("p", { class: "muted small" }, "A prescription cannot be verified while an alert is open, or after an alert was resolved as discontinue / therapy changed."));
   if (!queue.length) add(el, h("p", { class: "muted" }, "No prescriptions are waiting for verification."));
   for (const item of queue) {
@@ -470,7 +517,7 @@ VIEWS.verification = async (el, refresh) => {
 VIEWS.alert_form = async (el, refresh) => {
   const panel = () => el.closest(".main");
   const [open, guidance, rules] = await Promise.all([GET("/api/alerts?status=OPEN"), GET("/api/alerts/guidance"), GET("/api/interaction-rules")]);
-  add(el, h("h2", {}, "Decision-making form"),
+  add(el, h("h2", {}, "Resolve an alert"),
     h("details", {}, h("summary", {}, "Info: Making a form"),
       h("p", { class: "small" }, "Choose the outcome that describes what you decided, and write the clinical reasoning so another pharmacist could follow it. The decision, your name and the time are stored permanently in the audit log."),
       kv(Object.fromEntries(Object.entries(guidance).map(([k, v]) => [label(k), v])))),
@@ -500,20 +547,34 @@ VIEWS.refill_review = async (el, refresh) => {
 VIEWS.products = async (el, refresh) => {
   const panel = () => el.closest(".main");
   const products = await GET("/api/products");
-  const form = h("form", { class: "form" },
-    field("Name", input("name", { required: true, placeholder: "e.g. Metformin" })),
-    field("Barcode (GTIN, 8/12/13/14 digits)", input("gtin", { required: true, class: "mono", inputmode: "numeric" })),
-    field("Active ingredients (comma separated)", input("ingredients", { required: true, placeholder: "e.g. metformin" })),
-    field("Strength", input("strength", { required: true, placeholder: "e.g. 500 mg" })),
-    field("Dosage form", input("dosage_form", { required: true, placeholder: "e.g. tablet" })),
-    field("Selling price per unit ($)", input("unit_price", { type: "number", min: "0", step: "0.01", required: true })),
-    field("Cost per unit ($)", input("unit_cost", { type: "number", min: "0", step: "0.01", required: true })),
-    field("Reorder point", input("reorder_point", { type: "number", min: 0, value: 0 })),
-    field("Safety stock", input("safety_stock", { type: "number", min: 0, value: 0 })),
-    field("Supplier lead time (days)", input("lead_time_days", { type: "number", min: 0, max: 365, value: 7 })),
-    field("Max units per day (optional)", input("max_daily_quantity", { type: "number", min: 1 })),
-    h("label", { class: "wide" }, h("input", { type: "checkbox", name: "requires_prescription", checked: true }), " Requires a prescription"),
-    h("button", { class: "primary", type: "submit" }, "Add product"));
+  const stockSettings = h("details", { class: "stock-settings" },
+    h("summary", {}, "Stock settings"),
+    h("div", { class: "product-fields" },
+      field("Reorder point", input("reorder_point", { type: "number", min: 0, value: 0 })),
+      field("Safety stock", input("safety_stock", { type: "number", min: 0, value: 0 })),
+      field("Supplier lead time (days)", input("lead_time_days", { type: "number", min: 0, max: 365, value: 7 }))));
+  stockSettings.addEventListener("invalid", () => { stockSettings.open = true; }, true);
+
+  const form = h("form", { class: "product-form" },
+    h("fieldset", {},
+      h("legend", {}, "Medicine details"),
+      h("div", { class: "product-fields" },
+        field("Name", input("name", { required: true, placeholder: "e.g. Metformin" })),
+        field("Barcode (GTIN)", input("gtin", { required: true, class: "mono", inputmode: "numeric", placeholder: "8, 12, 13 or 14 digits" })),
+        field("Active ingredients", input("ingredients", { required: true, placeholder: "Separate multiple ingredients with commas" })),
+        field("Strength", input("strength", { required: true, placeholder: "e.g. 500 mg" })),
+        field("Dosage form", input("dosage_form", { required: true, placeholder: "e.g. tablet" })),
+        field("Max units per day (optional)", input("max_daily_quantity", { type: "number", min: 1 })),
+        h("label", { class: "wide row" },
+          input("requires_prescription", { type: "checkbox", checked: true }),
+          "Requires a prescription"))),
+    h("fieldset", {},
+      h("legend", {}, "Pricing"),
+      h("div", { class: "product-fields" },
+        field("Customer price per unit ($)", input("unit_price", { type: "number", min: "0", step: "0.01", required: true })),
+        field("Default purchase cost per unit ($)", input("unit_cost", { type: "number", min: "0", step: "0.01", required: true })))),
+    stockSettings,
+    h("button", { class: "primary", type: "submit" }, "Save medicine"));
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const f = formData(form);
@@ -528,20 +589,19 @@ VIEWS.products = async (el, refresh) => {
     const main = panel();
     // refresh() redraws the panel (and its message area), so show the hint after it.
     await quiet(act(main, () => POST("/api/products", body))
-      .then((p) => refresh().then(() => flash(main, `Added ${p.name}. Receive its first stock under "Check by Bar Code".`, "ok"))));
+      .then((p) => refresh().then(() => flash(main, `Added ${p.name}. Use Receive stock to record its first delivery.`, "ok"))));
   });
 
   add(el, h("h2", {}, "Products"),
-    h("p", { class: "muted small" }, "Add a medicine that is not in the catalogue yet. After that, staff can receive stock for it, and it appears in inventory, reorder suggestions, prescriptions and sales."),
+    h("details", { class: "add-medicine" }, h("summary", {}, "Add medicine"), form),
     table([
       { title: "Product", render: (p) => `${p.name} ${p.strength} ${p.dosage_form}` },
       { title: "Barcode", render: (p) => h("span", { class: "mono small" }, p.gtin) },
-      { title: "Price", num: true, render: (p) => money(p.unit_price_cents) },
-      { title: "Cost", num: true, render: (p) => money(p.unit_cost_cents) },
+      { title: "Customer price", num: true, render: (p) => money(p.unit_price_cents) },
+      { title: "Default purchase cost", num: true, render: (p) => money(p.unit_cost_cents) },
       { title: "Rx", render: (p) => p.requires_prescription ? "Yes" : "No (over the counter)" },
       { title: "Reorder point", num: true, render: (p) => p.reorder_point },
-    ], products, "No products yet."),
-    h("h3", {}, "Add product"), form);
+    ], products, "No products yet."));
 };
 
 // ------------------------------------------------- receiving (US5.1)
@@ -555,7 +615,7 @@ VIEWS.receive = async (el, refresh) => {
     field("Lot (if not in barcode)", input("lot_number")),
     field("Expiry (if not in barcode)", input("expiry_date", { type: "date" })),
     field("Supplier", input("supplier")),
-    h("div", { class: "row" }, h("button", { type: "button", onclick: doPreview }, "Check by Bar Code"), h("button", { class: "primary", type: "submit" }, "Receive")));
+    h("div", { class: "row" }, h("button", { type: "button", onclick: doPreview }, "Check barcode"), h("button", { class: "primary", type: "submit" }, "Receive")));
   async function doPreview() {
     const scan = scanForm.scan.value;
     try {
@@ -586,7 +646,7 @@ VIEWS.receive = async (el, refresh) => {
   });
 
   const yy = String(new Date().getFullYear() + 1).slice(2);
-  add(el, h("h2", {}, "Check by Bar Code"),
+  add(el, h("h2", {}, "Receive stock"),
     h("p", { class: "muted small" }, "Scanners that send GS1 DataMatrix data are supported. You can also type the human-readable form, or use | for the group separator."),
     scanForm, preview,
     h("details", {}, h("summary", { class: "small" }, "Example scans for the demo products"),
@@ -600,10 +660,11 @@ VIEWS.inventory = async (el) => {
   const rows = await GET("/api/inventory");
   add(el, h("h2", {}, "Inventory"), table([
     { title: "Product", render: (r) => `${r.product.name} ${r.product.strength}` },
-    { title: "On hand", num: true, render: (r) => r.below_reorder_point ? h("strong", {}, r.on_hand) : r.on_hand },
+    { title: "In stock", num: true, render: (r) => r.below_reorder_point ? h("strong", {}, r.on_hand) : r.on_hand },
     { title: "Reorder point", num: true, render: (r) => r.reorder_point },
     { title: "Expired on shelf", num: true, render: (r) => r.expired_on_shelf || "" },
-    { title: "Lots (first to expire first)", render: (r) => r.lots.map((l) => h("div", { class: "small" }, `${l.lot_number}: ${l.quantity_on_hand} · exp ${l.expiry_date}`)) },
+    { title: "Lots", render: (r) => r.lots.length ? disclosure(`View lots (${r.lots.length})`,
+      r.lots.map((l) => h("div", { class: "small" }, `${l.lot_number}: ${l.quantity_on_hand} units · expires ${l.expiry_date}`))) : "—" },
   ], rows));
 };
 
@@ -617,12 +678,12 @@ VIEWS.inventory_alerts = async (el, refresh) => {
       { title: "Severity", render: (a) => badge(a.severity) },
       { title: "Alert", render: (a) => label(a.type) },
       { title: "Product", render: (a) => a.product },
-      { title: "Details", render: (a) => a.message },
-      { title: "Values", render: (a) => h("span", { class: "small muted" }, a.lot_number ? `lot ${a.lot_number}, ${a.quantity} units, expires ${a.expiry_date}` : `on hand ${a.on_hand}, reorder point ${a.reorder_point}`) },
+      { title: "Details", render: (a) => [a.message, disclosure("Stock figures",
+        h("span", { class: "small muted" }, a.lot_number ? `Lot ${a.lot_number}, ${a.quantity} units, expires ${a.expiry_date}` : `In stock: ${a.on_hand}. Reorder point: ${a.reorder_point}.`))] },
     ], alerts, "No stock alerts."));
   }
   days.addEventListener("change", () => quiet(load()));
-  add(el, h("h2", {}, "Stock alerts"), h("div", { class: "row" }, "Near-expiry window (days):", days), list);
+  add(el, h("h2", {}, "Stock alerts"), h("label", { class: "row" }, "Show stock expiring within this many days", days), list);
   await load();
 };
 
@@ -641,42 +702,51 @@ VIEWS.reorder = async (el, refresh) => {
     store.set("reorderAll", showAll.checked ? "1" : "0");
     const rows = await GET(`/api/reorder-suggestions${showAll.checked ? "?all=1" : ""}`);
     const checks = new Map();
+    const create = h("button", { class: "primary", onclick: () => {
+      const ids = [...checks].filter(([, cb]) => cb.checked).map(([id]) => id);
+      if (!ids.length) return;
+      const body = { product_ids: ids };
+      if (supplierSel?.value) body.supplier_id = supplierSel.value;
+      quiet(act(panel(), () => POST("/api/purchase-orders", body), (po) => `Draft ${po.id} is awaiting approval in Purchase orders.`).then(load));
+    } }, "Draft purchase order");
+    const updateSelection = () => { create.disabled = ![...checks.values()].some((cb) => cb.checked); };
     put(list, 
       rows.length ? rows.map((r) => {
         const cb = h("input", { type: "checkbox", checked: r.triggered, disabled: !r.triggered });
         checks.set(r.product_id, cb);
+        cb.addEventListener("change", updateSelection);
         return h("div", { class: "card" },
-          h("div", { class: "row" }, cb, h("strong", {}, r.product), r.triggered ? badge(`Order ${r.suggested_quantity}`, "MODERATE") : badge("No order needed", "LOW"),
-            r.pending_approval ? badge(`${r.pending_approval} pending approval`, "") : null),
-          h("div", { class: "stats" }, [
-            ["Units used", `${r.units_used_in_window} in ${r.usage_window_days} d`], ["Avg daily usage", r.avg_daily_usage],
-            ["Lead time", `${r.lead_time_days} d`], ["Review period", `${r.review_period_days} d`], ["Safety stock", r.safety_stock],
-            ["On hand", r.on_hand], ["On order", r.on_order], ["Reorder point", r.reorder_point], ["Target stock", r.target_stock],
-            ["Estimated cost", money(r.estimated_cost_cents)],
-          ].map(([k, v]) => h("div", { class: "stat" }, h("b", {}, v), h("span", {}, k)))),
-          h("p", { class: "small mono" }, r.explanation));
+          h("div", { class: "row" },
+            h("label", { class: "row" }, cb, h("strong", {}, r.product)),
+            r.triggered ? badge(`Suggested: ${r.suggested_quantity} units`, "MODERATE") : badge("No reorder needed", "LOW"),
+            r.pending_approval ? badge(`${r.pending_approval} units awaiting approval`, "") : null),
+          h("p", { class: "small" }, `In stock: ${r.on_hand} · On order: ${r.on_order}`,
+            r.triggered ? ` · Estimated at default cost: ${money(r.estimated_cost_cents)}` : ""),
+          disclosure("How this was calculated",
+            kv({ "Units used": `${r.units_used_in_window} in ${r.usage_window_days} days`, "Average daily use": r.avg_daily_usage,
+              "Supplier lead time": `${r.lead_time_days} days`, "Review period": `${r.review_period_days} days`,
+              "Safety stock": r.safety_stock, "Reorder point": r.reorder_point, "Target stock": r.target_stock }),
+            h("p", { class: "small" }, r.explanation),
+            h("p", { class: "small muted" }, r.formula)));
       }) : h("p", { class: "muted" }, "Nothing needs reordering."),
       rows.some((r) => r.triggered) ? h("div", { class: "row" },
         supplierSel ? h("label", { class: "row" }, "Supplier", supplierSel) : null,
-        h("button", { class: "primary", onclick: () => {
-          const ids = [...checks].filter(([, cb]) => cb.checked).map(([id]) => id);
-          const body = { product_ids: ids };
-          if (supplierSel && supplierSel.value) body.supplier_id = supplierSel.value;
-          quiet(act(panel(), () => POST("/api/purchase-orders", body), (po) => `Drafted ${po.id}; it now needs approval in Purchase Inventory`).then(load));
-        } }, "Create purchase order for selected")) : null,
-      h("p", { class: "muted small" }, rows[0] ? rows[0].formula : ""));
+        create) : null);
+    updateSelection();
   }
   showAll.addEventListener("change", () => quiet(load()));
-  add(el, h("h2", {}, "Recommended: Reorder"), h("label", { class: "row" }, showAll, "Show every product, including those that do not need ordering"), list);
+  add(el, h("h2", {}, "Reorder suggestions"),
+    h("p", { class: "muted small" }, "See which medicines are running low and how much to buy. Select medicines to draft an order for approval."),
+    h("label", { class: "row" }, showAll, "Show all products"), list);
   await load();
 };
 
 VIEWS.purchase_orders = async (el, refresh) => {
   const panel = () => el.closest(".main");
   const orders = await GET("/api/purchase-orders");
-  add(el, h("h2", {}, "Purchase Inventory"),
-    h("p", { class: "muted small" }, "Suggested orders are never placed automatically. Approve, change quantities (with a reason) or reject."));
-  if (!orders.length) add(el, h("p", { class: "muted" }, "No purchase orders yet. Create one from Recommended: Reorder."));
+  add(el, h("h2", {}, "Purchase orders"),
+    h("p", { class: "muted small" }, "Review and approve drafts from Reorder suggestions. After staff record the delivery in Receive stock, mark the order as received here."));
+  if (!orders.length) add(el, h("p", { class: "muted" }, "No purchase orders yet. Draft one from Reorder suggestions."));
   for (const po of orders) {
     const qtyInputs = new Map();
     const reason = h("input", { name: "reason", placeholder: "Reason (required to modify or reject)" });
@@ -685,14 +755,15 @@ VIEWS.purchase_orders = async (el, refresh) => {
       h("div", { class: "row" }, h("strong", { class: "mono" }, po.id), badge(po.status, pending ? "MODERATE" : ""), h("span", { class: "muted small" }, `${po.supplier} · ${dt(po.created_at)}`)),
       table([
         { title: "Product", render: (l) => l.product_name },
-        { title: "Suggested", num: true, render: (l) => l.suggested_quantity },
         { title: "Quantity", num: true, render: (l) => {
           if (!pending) return l.quantity;
-          const inp = h("input", { type: "number", min: 0, value: l.quantity, class: "narrow" });
+          const inp = h("input", { type: "number", min: 0, value: l.quantity, class: "narrow", "aria-label": `Quantity for ${l.product_name}` });
           qtyInputs.set(l.product_id, inp); return inp; } },
-        { title: "Unit cost", num: true, render: (l) => [money(l.unit_cost_cents),
-          l.basis.unit_cost_source ? h("div", { class: "muted small" }, l.basis.unit_cost_source) : null] },
-        { title: "Basis", render: (l) => h("span", { class: "small mono" }, l.basis.explanation) },
+        { title: "Unit cost", num: true, render: (l) => money(l.unit_cost_cents) },
+        { title: "", render: (l) => disclosure("Order details",
+          h("p", { class: "small" }, `Suggested quantity: ${l.suggested_quantity}`),
+          l.basis.unit_cost_source ? h("p", { class: "small" }, l.basis.unit_cost_source) : null,
+          h("p", { class: "small" }, l.basis.explanation)) },
       ], po.lines),
       h("p", {}, `Total: ${money(po.total_cost_cents)}`),
       po.decision ? h("p", { class: "small" }, `${label(po.decision.decision)} ${dt(po.decision.at)}${po.decision.reason ? ` — ${po.decision.reason}` : ""}`) : null,
@@ -726,14 +797,22 @@ VIEWS.suppliers = async (el, refresh) => {
   const defaultCost = new Map(products.map((p) => [p.id, p.unit_cost_cents]));
 
   add(el, h("h2", {}, "Suppliers"),
-    h("p", { class: "muted small" }, "Contact details and the price each supplier charges per unit. A purchase order drafted for a supplier uses its prices; products it does not list keep their default cost."));
+    h("p", { class: "muted small" }, "Purchase orders use the supplier’s listed prices and fall back to the product’s default purchase cost."));
+  if (canEdit) {
+    const addForm = supplierForm();
+    addForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      await quiet(act(panel(), () => POST("/api/suppliers", formData(addForm)), (s) => `Added ${s.name}`).then(refresh));
+    });
+    add(el, disclosure("Add supplier", addForm));
+  }
   if (!suppliers.length) add(el, h("p", { class: "muted" }, "No suppliers yet."));
 
   for (const s of suppliers) {
     const priceSel = select("product_id", products.map((p) => [p.id, `${p.name} ${p.strength}`]));
-    const priceForm = h("form", { class: "row" }, priceSel,
-      input("price", { type: "number", min: "0.01", step: "0.01", required: true, placeholder: "Price per unit ($)", class: "narrow" }),
-      h("button", { type: "submit" }, "Set price"));
+    const priceForm = h("form", { class: "form" }, field("Product", priceSel),
+      field("Supplier price per unit ($)", input("price", { type: "number", min: "0.01", step: "0.01", required: true })),
+      h("button", { type: "submit" }, "Save price"));
     priceForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const { product_id, price } = formData(priceForm);
@@ -745,31 +824,23 @@ VIEWS.suppliers = async (el, refresh) => {
       await quiet(act(panel(), () => PATCH(`/api/suppliers/${s.id}`, formData(editForm)), "Supplier updated").then(refresh));
     });
     add(el, h("div", { class: "card" },
-      h("div", { class: "row" }, h("strong", {}, s.name), s.active ? null : badge("Deactivated", "HIGH"), h("span", { class: "muted small mono" }, s.id)),
-      kv({ Contact: s.contact_name, Phone: s.phone, Email: s.email, Address: s.address }),
-      h("h3", {}, "Price list"),
-      table([
-        { title: "Product", render: (p) => p.product_name },
-        { title: "Supplier price", num: true, render: (p) => money(p.unit_cost_cents) },
-        { title: "Default cost", num: true, render: (p) => money(defaultCost.get(p.product_id)) },
-        { title: "Updated", render: (p) => dt(p.updated_at) },
-        canEdit ? { title: "", render: (p) => h("button", { class: "danger", onclick: () => quiet(act(panel(), () => DEL(`/api/suppliers/${s.id}/prices/${p.product_id}`), "Price removed").then(refresh)) }, "Remove") } : null,
-      ].filter(Boolean), s.prices, "No prices listed yet."),
-      canEdit && products.length ? priceForm : null,
-      canEdit ? h("details", {}, h("summary", {}, "Edit details"), editForm) : null,
-      canEdit ? h("div", { class: "row" }, s.active
-        ? h("button", { class: "danger", onclick: () => { if (confirm(`Deactivate ${s.name}? Existing orders keep their supplier name.`)) quiet(act(panel(), () => POST(`/api/suppliers/${s.id}/deactivate`), "Deactivated").then(refresh)); } }, "Deactivate")
-        : h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/suppliers/${s.id}/reactivate`), "Reactivated").then(refresh)) }, "Reactivate")) : null));
+      h("div", { class: "stack" },
+        h("div", { class: "row" }, h("strong", {}, s.name), s.active ? null : badge("Deactivated", "HIGH")),
+        disclosure("Contact details", kv({ Contact: s.contact_name, Phone: s.phone, Email: s.email, Address: s.address, "Supplier ID": s.id })),
+        disclosure(`Price list (${s.prices.length})`,
+          table([
+            { title: "Product", render: (p) => p.product_name },
+            { title: "Supplier price", num: true, render: (p) => money(p.unit_cost_cents) },
+            { title: "Default cost", num: true, render: (p) => money(defaultCost.get(p.product_id)) },
+            { title: "Updated", render: (p) => dt(p.updated_at) },
+            canEdit ? { title: "", render: (p) => h("button", { class: "danger", onclick: () => quiet(act(panel(), () => DEL(`/api/suppliers/${s.id}/prices/${p.product_id}`), "Price removed").then(refresh)) }, "Remove price") } : null,
+          ].filter(Boolean), s.prices, "No prices listed yet."),
+          canEdit && products.length ? priceForm : null),
+        canEdit ? disclosure("Manage supplier", editForm, s.active
+          ? h("button", { class: "danger", onclick: () => { if (confirm(`Deactivate ${s.name}? Existing orders keep their supplier name.`)) quiet(act(panel(), () => POST(`/api/suppliers/${s.id}/deactivate`), "Deactivated").then(refresh)); } }, "Deactivate")
+          : h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/suppliers/${s.id}/reactivate`), "Reactivated").then(refresh)) }, "Reactivate")) : null)));
   }
 
-  if (canEdit) {
-    const addForm = supplierForm();
-    addForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      await quiet(act(panel(), () => POST("/api/suppliers", formData(addForm)), (s) => `Added ${s.name}`).then(refresh));
-    });
-    add(el, h("h3", {}, "Add supplier"), addForm);
-  }
 };
 
 // ------------------------------------------------- sales (US8.1)
@@ -787,7 +858,7 @@ VIEWS.orders = async (el, refresh) => {
   const orders = await GET("/api/sales/payable");
   const receipt = state.lastReceipt ? receiptView(state.lastReceipt) : null;
   state.lastReceipt = null;
-  add(el, h("h2", {}, "See orders"), h("p", { class: "muted small" }, "Dispensed prescriptions waiting for payment. Payment completes the hand-over."), receipt);
+  add(el, h("h2", {}, "Orders awaiting payment"), h("p", { class: "muted small" }, "Recording payment marks the prescription as picked up."), receipt);
   if (!orders.length) add(el, h("p", { class: "muted" }, "No orders are waiting for payment."));
   for (const o of orders) {
     const method = select("method", ["CARD", "CASH"]);
@@ -814,7 +885,7 @@ VIEWS.sales = async (el, refresh) => {
   addLine();
   const method = select("method", ["CASH", "CARD"]);
   const amount = h("input", { type: "number", step: "0.01", min: 0, placeholder: "Cash received" });
-  add(el, h("h2", {}, "Record Sales"), h("p", { class: "muted small" }, "Over-the-counter items. Prescription items are paid from See orders."),
+  add(el, h("h2", {}, "Over-the-counter sales"), h("p", { class: "muted small" }, "For prescription sales, use Orders awaiting payment."),
     lines, h("div", { class: "row" }, h("button", { type: "button", onclick: addLine }, "Add item"), method, amount,
       h("button", { class: "primary", onclick: () => {
         const items = [...lines.querySelectorAll(".line")].map((l) => ({ product_id: l.querySelector("select").value, quantity: intOrNull(l.querySelector("input").value) }));
@@ -828,7 +899,7 @@ VIEWS.receipts = async (el) => {
   const num = input("number", { placeholder: "R-YYYYMMDD-00001", class: "mono" });
   const sales = await GET("/api/sales");
   const show = async (n) => { try { put(out, receiptView(await GET(`/api/receipts/${encodeURIComponent(n)}`))); } catch (err) { put(out, h("div", { class: "flash error" }, err.message)); } };
-  add(el, h("h2", {}, "Issue Receipts"), h("div", { class: "row" }, num, h("button", { onclick: () => show(num.value) }, "Find")), out,
+  add(el, h("h2", {}, "Receipts"), h("div", { class: "row" }, field("Receipt number", num), h("button", { onclick: () => show(num.value) }, "Find receipt")), out,
     h("h3", {}, "Recent sales"),
     table([{ title: "Receipt", render: (s) => h("span", { class: "mono" }, s.receipt_number) }, { title: "When", render: (s) => dt(s.created_at) },
       { title: "Linked to", render: (s) => s.prescription_ids.join(", ") || "Over the counter" }, { title: "Method", render: (s) => label(s.method) },
@@ -863,35 +934,41 @@ VIEWS.reports = async (el) => {
       ["At/below reorder point", ops.products_at_or_below_reorder_point], ["Lots expiring ≤ 90 d", ops.lots_expiring_within_90_days],
       ["POs pending approval", ops.purchase_orders_pending], ["Refills open", ops.refills_open], ["Audit entries", ops.audit_entries],
     ].map(([k, v]) => h("div", { class: "stat" }, h("b", {}, v), h("span", {}, k)))),
-    h("h3", {}, "Prescriptions by stage"),
-    table([{ title: "Stage", render: (r) => label(r[0]) }, { title: "Count", num: true, render: (r) => r[1] }], Object.entries(ops.prescriptions_by_status)),
-    h("h3", {}, "Sales"), h("div", { class: "row" }, "From", start, "to", end), salesOut,
-    h("h3", {}, "Clinical alert overrides"), overridesOut);
+    disclosure("Prescriptions by stage",
+      table([{ title: "Stage", render: (r) => label(r[0]) }, { title: "Count", num: true, render: (r) => r[1] }], Object.entries(ops.prescriptions_by_status))),
+    h("h3", {}, "Sales"), h("div", { class: "row" }, field("From", start), field("To", end)), salesOut,
+    disclosure("Clinical alert overrides", overridesOut));
   await load();
 };
 
 VIEWS.audit = async (el) => {
   const panel = () => el.closest(".main");
   const filters = h("form", { class: "form" },
-    field("Action", input("action", { placeholder: "e.g. ALERT_RESOLVED" })), field("Entity type", input("entity_type", { placeholder: "e.g. Prescription" })),
-    field("Entity id", input("entity_id")), field("Limit", input("limit", { type: "number", value: 200, min: 1, max: 1000 })),
-    h("button", { type: "submit" }, "Filter"));
+    field("Action code", input("action", { placeholder: "e.g. ALERT_RESOLVED" })), field("Record type", input("entity_type", { placeholder: "e.g. Prescription" })),
+    field("Record ID", input("entity_id")), field("Maximum entries", input("limit", { type: "number", value: 200, min: 1, max: 1000 })),
+    h("button", { type: "submit" }, "Apply filters"),
+    h("button", { type: "button", onclick: () => { filters.reset(); quiet(load()); } }, "Clear filters"));
   const out = h("div");
   async function load() {
     const params = new URLSearchParams(Object.entries(formData(filters)).filter(([, v]) => v));
     const rows = await GET(`/api/audit?${params}`);
     put(out, table([
-      { title: "#", num: true, render: (e) => e.sequence }, { title: "Time", render: (e) => dt(e.at) }, { title: "Actor", render: (e) => e.actor_name },
-      { title: "Action", render: (e) => h("span", { class: "mono" }, e.action) }, { title: "Entity", render: (e) => `${e.entity_type} ${e.entity_id || ""}` },
-      { title: "Details", render: (e) => h("span", { class: "small mono" }, Object.keys(e.details).length ? JSON.stringify(e.details) : "") },
+      { title: "When", render: (e) => dt(e.at) }, { title: "Who", render: (e) => e.actor_name },
+      { title: "What changed", render: (e) => label(e.action) },
+      { title: "Record", render: (e) => e.entity_type },
+      { title: "", render: (e) => disclosure("View entry",
+        kv({ "Entry number": e.sequence, "Action code": e.action, "Record ID": e.entity_id || "—" }),
+        Object.keys(e.details).length ? h("pre", { class: "audit-data small" }, JSON.stringify(e.details, null, 2)) : null) },
     ], rows, "No matching entries."));
   }
   filters.addEventListener("submit", (e) => { e.preventDefault(); quiet(load()); });
   add(el, h("h2", {}, "Audit log"),
-    h("div", { class: "row" }, h("button", { onclick: () => quiet(act(panel(), () => GET("/api/audit/verify"),
-      (r) => r.valid ? `Audit chain intact: ${r.checked} entries verified.` : `Audit chain BROKEN at ${r.broken_at}: ${r.reason}`)) }, "Verify integrity"),
-    h("span", { class: "muted small" }, "Entries are append-only and hash-chained; any edit or deletion is detected.")),
-    filters, out);
+    h("p", { class: "muted small" }, "See who did what and when."),
+    disclosure("Filter entries", filters), out,
+    disclosure("Verify audit history",
+      h("p", { class: "muted small" }, "Check for altered entries or gaps in the log."),
+      h("button", { onclick: () => quiet(act(panel(), () => GET("/api/audit/verify"),
+        (r) => r.valid ? `Verified ${r.checked} entries.` : `Verification failed at entry ${r.broken_at}: ${r.reason}`)) }, "Run check")));
   await load();
 };
 
@@ -949,10 +1026,10 @@ VIEWS.notifications = async (el, refresh) => {
   const panel = () => el.closest(".main");
   const [{ preferences: p }, sent] = await Promise.all([GET("/api/me/notification-preferences"), GET("/api/me/notifications")]);
   const choice = select("channel", [["SMS", "SMS text message"], ["EMAIL", "Email"], ["IN_APP", "In-app only"]], { value: p.channel || "SMS" });
-  add(el, h("h2", {}, "Select notifications"),
+  add(el, h("h2", {}, "Notifications"),
     kv({ "Current channel": p.channel ? label(p.channel) : "Not chosen", Consent: p.consent_given ? `Given (policy ${p.policy_version})` : "Not given – no messages are sent" }),
     h("div", { class: "row" }, choice, h("button", { class: "primary", onclick: () => quiet(act(panel(), () => POST("/api/me/notification-preferences/channel", { channel: choice.value }), "Channel saved").then(refresh)) }, "Save channel")),
-    !p.consent_given ? h("p", { class: "small muted" }, "Messages are only sent after you give consent under Consent and Policies.") : null,
+    !p.consent_given ? h("p", { class: "small muted" }, "To start receiving messages, open Communication consent.") : null,
     h("h3", {}, "Messages"),
     table([{ title: "When", render: (n) => dt(n.created_at) }, { title: "Subject", render: (n) => n.subject }, { title: "Message", render: (n) => n.message },
       { title: "Delivery", render: (n) => n.status === "SENT" ? `${label(n.channel)} → ${n.destination}` : h("span", { class: "muted" }, `Not sent: ${n.suppressed_reason}`) }], sent, "No messages yet."));
@@ -961,9 +1038,9 @@ VIEWS.notifications = async (el, refresh) => {
 VIEWS.consent = async (el, refresh) => {
   const panel = () => el.closest(".main");
   const { preferences: p, policy } = await GET("/api/me/notification-preferences");
-  add(el, h("h2", {}, "Consent and Policies"),
+  add(el, h("h2", {}, "Communication consent"),
     h("div", { class: "card" }, h("h3", {}, `Communication policy (version ${policy.version})`), h("p", {}, policy.text)),
-    kv({ Status: p.consent_given ? `Consent given for ${label(p.channel)}` : "No consent on file", Channel: p.channel ? label(p.channel) : "Choose one under Select notifications first" }),
+    kv({ Status: p.consent_given ? `Consent given for ${label(p.channel)}` : "No consent on file", Channel: p.channel ? label(p.channel) : "Choose a channel in Notifications first" }),
     h("div", { class: "row" },
       p.consent_given
         ? h("button", { class: "danger", onclick: () => quiet(act(panel(), () => POST("/api/me/consent/withdraw"), "Consent withdrawn").then(refresh)) }, "Withdraw consent")
