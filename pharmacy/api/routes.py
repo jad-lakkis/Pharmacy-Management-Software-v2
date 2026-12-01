@@ -246,6 +246,11 @@ class Api:
         r("POST", "/api/inventory/receive", lambda q: a.inventory.receive(
             q.user, q.b("product_id"), q.b("lot_number"), q.b("expiry_date"), q.b("quantity"), q.b("supplier")))
         r("GET", "/api/inventory/alerts", lambda q: a.inventory.inventory_alerts(q.user, q.q("days", "90")))
+        r("GET", "/api/stock-adjust", lambda q: a.inventory.adjust_view(q.user))
+        r("POST", "/api/stock-adjust/add", lambda q: a.inventory.add_stock(
+            q.user, q.b("product_id"), q.b("lot_number"), q.b("expiry_date"), q.b("quantity"), q.b("note")))
+        r("POST", "/api/stock-adjust/remove", lambda q: a.inventory.remove_stock(
+            q.user, q.b("product_id"), q.b("quantity"), q.b("reason"), q.b("lot_id")))
 
         # Prescriptions (US3.1, US3.2)
         r("GET", "/api/prescriptions", lambda q: [

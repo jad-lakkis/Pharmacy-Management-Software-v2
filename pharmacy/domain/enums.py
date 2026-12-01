@@ -31,6 +31,7 @@ class Permission(str, Enum):
     INVENTORY_RECEIVE = "inventory.receive"
     INVENTORY_ALERTS = "inventory.alerts"
     PRODUCT_MANAGE = "inventory.products"
+    INVENTORY_ADJUST = "inventory.adjust"
     # Purchasing (US6.1, US6.2)
     PURCHASE_VIEW = "purchasing.view"
     PURCHASE_DECIDE = "purchasing.decide"
@@ -113,6 +114,8 @@ class MovementReason(str, Enum):
     RECEIVE = "RECEIVE"
     DISPENSE = "DISPENSE"
     SALE = "SALE"
+    ADJUST_IN = "ADJUST_IN"
+    ADJUST_OUT = "ADJUST_OUT"
 
 
 class PurchaseOrderStatus(str, Enum):

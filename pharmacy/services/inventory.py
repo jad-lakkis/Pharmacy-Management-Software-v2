@@ -1,5 +1,6 @@
 """Products, receiving by scan (US5.1) and stock alerts (US5.2)."""
 
+from dataclasses import asdict
 from datetime import date
 from typing import Any, Optional
 
@@ -141,12 +142,27 @@ class InventoryService(Service):
         source: str = "manual",
     ) -> InventoryLot:
         self.access.require(actor, P.INVENTORY_RECEIVE)
+        product, lot, qty = self._add_to_lot(
+            actor, product_id, lot_number, expiry_date, quantity, supplier,
+            MovementReason.RECEIVE, f"{source}:{lot_number}")
+        self.audit.record(actor, "STOCK_RECEIVED", "InventoryLot", lot.id, {
+            "product": product.name, "lot": lot.lot_number, "expiry": lot.expiry_date.isoformat(),
+            "quantity": qty, "source": source,
+        })
+        return lot
+
+    def _add_to_lot(
+        self, actor: User, product_id: str, lot_number: str, expiry_date: Any, quantity: Any,
+        supplier: Optional[str], reason: MovementReason, reference: str,
+    ) -> tuple[Product, InventoryLot, int]:
+        """Add units to a new or existing lot and record the movement.
+        Callers check permissions and write their own audit entry."""
         product = self.repos.products.get(product_id)
         lot_number = barcode.validate_lot(require_text(lot_number, "lot number", 20))
         expiry = require_date(expiry_date, "expiry date")
         qty = require_int(quantity, "quantity", 1, 100_000)
         if expiry <= self.clock.today():
-            raise ValidationError("expired stock cannot be received")
+            raise ValidationError("expired stock cannot be added")
         now = self.clock.now()
         lot = self.repos.lots.by_product_and_lot(product.id, lot_number)
         if lot is not None:
@@ -166,13 +182,72 @@ class InventoryService(Service):
             self.repos.lots.add(lot)
         self.repos.movements.add(StockMovement(
             id=new_id("MOV"), product_id=product.id, lot_id=lot.id, delta=qty,
-            reason=MovementReason.RECEIVE, reference=f"{source}:{lot_number}", at=now, by=actor.id,
+            reason=reason, reference=reference, at=now, by=actor.id,
         ))
-        self.audit.record(actor, "STOCK_RECEIVED", "InventoryLot", lot.id, {
-            "product": product.name, "lot": lot_number, "expiry": expiry.isoformat(),
-            "quantity": qty, "source": source,
+        return product, lot, qty
+
+    # ---- direct stock adjustments ("Modify stock") ------------------------
+    def adjust_view(self, actor: User) -> list[dict[str, Any]]:
+        """Every product with all its lots that still hold units, including
+        expired ones, so they can be removed."""
+        self.access.require(actor, P.INVENTORY_ADJUST)
+        today = self.clock.today()
+        rows = []
+        for product in self.repos.products.list():
+            lots = sorted((l for l in self.repos.lots.for_product(product.id) if l.quantity_on_hand > 0),
+                          key=lambda l: (l.expiry_date, l.received_at))
+            rows.append({
+                "product": product,
+                "on_hand": sum(l.quantity_on_hand for l in lots if l.expiry_date > today),
+                "expired_on_shelf": sum(l.quantity_on_hand for l in lots if l.expiry_date <= today),
+                "lots": [{**asdict(l), "expired": l.expiry_date <= today} for l in lots],
+            })
+        return rows
+
+    def add_stock(self, actor: User, product_id: str, lot_number: str, expiry_date: Any,
+                  quantity: Any, note: Optional[str] = None) -> InventoryLot:
+        """Add units straight to stock, without a scan or purchase order."""
+        self.access.require(actor, P.INVENTORY_ADJUST)
+        note = optional_text(note, "note", 200)
+        product, lot, qty = self._add_to_lot(
+            actor, product_id, lot_number, expiry_date, quantity, None,
+            MovementReason.ADJUST_IN, f"adjust:{note or 'added'}"[:220])
+        self.audit.record(actor, "STOCK_ADDED", "InventoryLot", lot.id, {
+            "product": product.name, "lot": lot.lot_number, "expiry": lot.expiry_date.isoformat(),
+            "quantity": qty, "note": note,
         })
         return lot
+
+    def remove_stock(self, actor: User, product_id: str, quantity: Any, reason: Any,
+                     lot_id: Optional[str] = None) -> dict[str, Any]:
+        """Take units out of stock. With ``lot_id`` the units come from that
+        lot (expired lots allowed); otherwise soonest-expiring lots go first."""
+        self.access.require(actor, P.INVENTORY_ADJUST)
+        product = self.repos.products.get(product_id)
+        reason = require_text(reason, "reason", 120)
+        qty = require_int(quantity, "quantity", 1, 100_000)
+        reference = f"adjust:{reason}"
+        if lot_id:
+            lot = self.repos.lots.get(lot_id)
+            if lot.product_id != product.id:
+                raise ValidationError("that lot belongs to a different product")
+            if lot.quantity_on_hand < qty:
+                raise ConflictError(f"lot {lot.lot_number} only has {lot.quantity_on_hand} units")
+            lot.quantity_on_hand -= qty
+            self.repos.lots.update(lot)
+            self.repos.movements.add(StockMovement(
+                id=new_id("MOV"), product_id=product.id, lot_id=lot.id, delta=-qty,
+                reason=MovementReason.ADJUST_OUT, reference=reference, at=self.clock.now(), by=actor.id,
+            ))
+            allocations = [LotAllocation(lot.id, lot.lot_number, lot.expiry_date, qty)]
+        else:
+            allocations = self.allocate(actor, product.id, qty, MovementReason.ADJUST_OUT, reference)
+        self.audit.record(actor, "STOCK_REMOVED", "Product", product.id, {
+            "product": product.name, "quantity": qty, "reason": reason,
+            "lots": [[a.lot_number, a.quantity] for a in allocations],
+        })
+        return {"product": product.name, "quantity": qty, "allocations": allocations,
+                "on_hand": self.on_hand(product.id)}
 
     # ---- stock levels ----------------------------------------------------
     def on_hand(self, product_id: str, today: Optional[date] = None) -> int:
