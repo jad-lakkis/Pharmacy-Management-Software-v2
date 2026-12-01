@@ -64,6 +64,9 @@ const d = (s) => s ? String(s).slice(0, 10) : "";
 const label = (s) => String(s || "").replaceAll("_", " ").toLowerCase().replace(/^./, (m) => m.toUpperCase());
 const badge = (text, cls) => h("span", { class: `badge ${cls || text || ""}` }, label(text));
 const has = (perm) => state.me && state.me.permissions.includes(perm);
+// Where a lot sits in its product's stock queue (soonest expiry leaves first).
+const queueBadge = (l) => l.expired ? badge("Excluded (expired)", "HIGH")
+  : l.queue_position === 1 ? badge("Next out", "LOW") : h("span", { class: "muted small" }, `#${l.queue_position} in queue`);
 
 function table(columns, rows, empty = "Nothing to show.") {
   if (!rows.length) return h("p", { class: "muted" }, empty);
@@ -98,20 +101,44 @@ function centsFromInput(v) {
   return Number.isFinite(n) ? Math.round(n * 100) : v;
 }
 
-// Flash messages inside the main panel
-function flash(container, message, kind = "ok") {
-  const box = container.querySelector(".flash-slot");
-  if (!box) return;
-  put(box, h("div", { class: `flash ${kind}` }, message));
+// Status messages. Toasts live outside the task panel, so they survive the
+// panel being redrawn by refresh() after an action.
+function toast(message, kind = "ok") {
+  let stack = document.getElementById("toasts");
+  if (!stack) {
+    stack = h("div", { id: "toasts", class: "toasts", role: "status", "aria-live": "polite" });
+    document.body.appendChild(stack);
+  }
+  const icon = { ok: "✓", error: "!", info: "i" }[kind] || "";
+  const item = h("div", { class: `toast ${kind}` },
+    h("span", { class: "toast-icon", "aria-hidden": "true" }, icon), h("span", { class: "toast-text" }, message),
+    h("button", { class: "toast-close", type: "button", "aria-label": "Dismiss", onclick: () => item.remove() }, "×"));
+  stack.appendChild(item);
+  while (stack.children.length > 4) stack.firstChild.remove();
+  setTimeout(() => item.remove(), kind === "error" ? 9000 : 6000);
 }
-async function act(container, fn, okMessage) {
+
+// The button that started the current action, so it can show progress.
+function busyButton() {
+  const el = document.activeElement;
+  if (el && el.tagName === "BUTTON") return el;
+  const form = el && el.form;
+  return form ? form.querySelector("button[type=submit], button:not([type])") : null;
+}
+// Run a request with a lasting effect and always report its outcome.
+async function act(container, fn, okMessage = "Done") {
+  const button = busyButton();
+  const text = button && button.textContent;
+  if (button) { button.disabled = true; button.textContent = "Saving…"; }
   try {
     const result = await fn();
-    if (okMessage) flash(container, typeof okMessage === "function" ? okMessage(result) : okMessage, "ok");
+    if (okMessage) toast(typeof okMessage === "function" ? okMessage(result) : okMessage, "ok");
     return result;
   } catch (err) {
-    flash(container, err.message, "error");
+    toast(err.message, "error");
     throw err;
+  } finally {
+    if (button && button.isConnected) { button.disabled = false; button.textContent = text; }
   }
 }
 const quiet = (p) => p.catch(() => {});
@@ -120,7 +147,7 @@ const quiet = (p) => p.catch(() => {});
 const root = () => document.getElementById("app");
 
 function logout(expired) {
-  if (state.token && !expired) quiet(POST("/api/logout"));
+  if (state.token && !expired) { quiet(POST("/api/logout")); toast("Signed out", "info"); }
   state = { token: null, me: null, task: null, lastReceipt: null };
   store.del("token"); store.del("task");
   renderLogin(expired ? "Your session ended. Please sign in again." : null);
@@ -149,7 +176,8 @@ async function renderLogin(message) {
       state.token = res.token; store.set("token", res.token);
       state.me = res;
       state.task = null;
-      renderShell();
+      enterApp();
+      toast(`Signed in as ${res.user.display_name}`, "info");
     } catch (err) { put(slot, h("div", { class: "flash error" }, err.message)); }
   });
   put(root(), box);
@@ -168,12 +196,47 @@ async function renderLogin(message) {
 
 async function boot() {
   if (!state.token) return renderLogin();
-  try { state.me = await GET("/api/me"); renderShell(); } catch { /* logout() already shown */ }
+  try { state.me = await GET("/api/me"); enterApp(); } catch { /* logout() already shown */ }
+}
+
+// Accounts whose password was set by someone else must choose their own
+// before they can do anything (the server refuses every other request).
+function enterApp() {
+  if (state.me.user.must_change_password) renderPasswordChange();
+  else renderShell();
+}
+
+function renderPasswordChange() {
+  const form = h("form", { class: "form" },
+    field("Current password", input("current_password", { type: "password", autocomplete: "current-password", required: true, autofocus: true })),
+    field("New password", input("new_password", { type: "password", autocomplete: "new-password", required: true, minlength: 8 })),
+    field("Repeat new password", input("confirm", { type: "password", autocomplete: "new-password", required: true, minlength: 8 })),
+    h("button", { class: "primary", type: "submit" }, "Save new password"),
+    h("button", { type: "button", onclick: () => logout(false) }, "Sign out"));
+  const slot = h("div", { class: "flash-slot", role: "status" });
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const { current_password, new_password, confirm } = formData(form);
+    if (new_password !== confirm) { put(slot, h("div", { class: "flash error" }, "The new passwords do not match.")); return; }
+    try {
+      state.me = await act(null, () => POST("/api/me/password", { current_password, new_password }), "Password changed. Welcome!");
+      renderShell();
+    } catch (err) { put(slot, h("div", { class: "flash error" }, err.message)); }
+  });
+  put(root(), h("main", { class: "login" },
+    h("div", { class: "login-brand" },
+      h("span", { class: "login-mark", "aria-hidden": "true" }),
+      h("h1", {}, "Pharmacy Management"),
+      h("div", { class: "login-art", "aria-hidden": "true" })),
+    h("section", { class: "login-panel", "aria-labelledby": "pw-title" },
+      h("h2", { id: "pw-title" }, "Choose a new password"),
+      h("p", { class: "muted small" }, `Welcome, ${state.me.user.display_name}. Your password was set by the pharmacy, so you need to choose your own before continuing. Use at least 8 characters with a letter and a digit.`),
+      slot, form)));
 }
 
 const TASK_LABELS = {
   access: ["Users & access", "Manage user accounts and roles"],
-  patients: ["Patients & prescribers", "Find and update profiles"],
+  patients: ["Patients & prescribers", "Patient accounts, profiles and prescribers"],
   patient_record: ["Patient records", "Allergies and medication history"],
   workflow: ["Prescriptions", "Enter prescriptions and track their progress"],
   verification: ["Verify prescriptions", "Review prescriptions and clinical alerts"],
@@ -254,7 +317,7 @@ VIEWS.access = async (el, refresh) => {
     e.preventDefault();
     const data = formData(addForm);
     if (data.role !== "PATIENT") data.patient_id = null;
-    await quiet(act(panel(), () => POST("/api/users", data), (u) => `Added ${u.username}`).then(refresh));
+    await quiet(act(panel(), () => POST("/api/users", data), (u) => `Account created: ${u.username} (${label(u.role)})`).then(refresh));
   });
 
   const rows = users.map((u) => {
@@ -272,19 +335,19 @@ VIEWS.access = async (el, refresh) => {
       { title: "", render: ({ u, roleSel, permSel }) => disclosure("Manage account",
         h("p", { class: "muted small" }, "Changing roles resets this user's custom permissions."),
         h("div", { class: "row" }, field("Role", roleSel),
-          h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/role`, { role: roleSel.value }), "Role updated").then(refresh)) }, "Save role")),
+          h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/role`, { role: roleSel.value }), (x) => `${x.username}'s role changed to ${label(x.role)}`).then(refresh)) }, "Save role")),
         h("h3", {}, "Custom permissions"),
         u.granted_permissions.map((p) => h("div", { class: "small" }, `Granted: ${p}`)),
         u.revoked_permissions.map((p) => h("div", { class: "small muted" }, `Revoked: ${p}`)),
         h("div", { class: "row" }, field("Permission", permSel),
-          h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/permissions`, { action: "grant", permission: permSel.value }), "Granted").then(refresh)) }, "Grant"),
-          h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/permissions`, { action: "revoke", permission: permSel.value }), "Revoked").then(refresh)) }, "Revoke")),
+          h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/permissions`, { action: "grant", permission: permSel.value }), (x) => `Granted ${permSel.value} to ${x.username}`).then(refresh)) }, "Grant"),
+          h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/permissions`, { action: "revoke", permission: permSel.value }), (x) => `Revoked ${permSel.value} from ${x.username}`).then(refresh)) }, "Revoke")),
         h("h3", {}, "Account actions"),
         h("div", { class: "row" },
           u.active
-            ? h("button", { class: "danger", onclick: () => { if (confirm(`Deactivate ${u.username}? Their audit history will be kept.`)) quiet(act(panel(), () => POST(`/api/users/${u.id}/deactivate`), "Deactivated").then(refresh)); } }, "Deactivate")
-            : h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/reactivate`), "Reactivated").then(refresh)) }, "Reactivate"),
-          h("button", { onclick: () => { const pw = prompt(`New password for ${u.username} (8+ characters)`); if (pw) quiet(act(panel(), () => POST(`/api/users/${u.id}/password`, { password: pw }), "Password reset")); } }, "Reset password"))) },
+            ? h("button", { class: "danger", onclick: () => { if (confirm(`Deactivate ${u.username}? Their audit history will be kept.`)) quiet(act(panel(), () => POST(`/api/users/${u.id}/deactivate`), `${u.username} deactivated`).then(refresh)); } }, "Deactivate")
+            : h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/users/${u.id}/reactivate`), `${u.username} reactivated`).then(refresh)) }, "Reactivate"),
+          h("button", { onclick: () => { const pw = prompt(`New password for ${u.username} (8+ characters)`); if (pw) quiet(act(panel(), () => POST(`/api/users/${u.id}/password`, { password: pw }), `Password reset for ${u.username}`)); } }, "Reset password"))) },
     ], rows),
     disclosure("Default permissions by role",
       table([{ title: "Role", render: (r) => label(r[0]) }, { title: "Permissions", render: (r) => r[1].join(", ") }],
@@ -308,21 +371,55 @@ VIEWS.patients = async (el, refresh) => {
   const detail = h("div");
   const results = h("div");
   const search = input("q", { placeholder: "Search by name, phone or email" });
+  const canAccounts = has("patients.accounts");
   async function runSearch() {
-    const list = await GET(`/api/patients?q=${encodeURIComponent(search.value)}`);
+    const q = encodeURIComponent(search.value);
+    if (!canAccounts) {
+      const list = await GET(`/api/patients?q=${q}`);
+      put(results, table([
+        { title: "Patient", render: (p) => p.full_name },
+        { title: "Date of birth", render: (p) => p.date_of_birth },
+        { title: "Contact", render: (p) => [p.phone, p.email].filter(Boolean).join(" · ") },
+        { title: "", render: (p) => h("button", { onclick: () => showPatient(p.id) }, "Open") },
+      ], list, "No patients match."));
+      return;
+    }
+    // A cut-down Users & access: patient logins only, no roles or permissions.
+    const rows = await GET(`/api/patient-accounts?q=${q}`);
     put(results, table([
-      { title: "Patient", render: (p) => p.full_name },
-      { title: "Date of birth", render: (p) => p.date_of_birth },
-      { title: "Contact", render: (p) => [p.phone, p.email].filter(Boolean).join(" · ") },
-      { title: "", render: (p) => h("button", { onclick: () => showPatient(p.id) }, "Open") },
-    ], list, "No patients match."));
+      { title: "Patient", render: (r) => [h("div", {}, r.patient.full_name), h("div", { class: "muted small" }, r.patient.date_of_birth)] },
+      { title: "Account", render: (r) => r.account
+        ? [h("div", { class: "mono small" }, r.account.username),
+          !r.account.active ? badge("Deactivated", "HIGH") : r.account.must_change_password ? badge("Must change password", "MODERATE") : badge("Active", "LOW")]
+        : h("span", { class: "muted small" }, "No login") },
+      { title: "", render: (r) => h("div", { class: "row" },
+        h("button", { onclick: () => showPatient(r.patient.id) }, "Open record"),
+        r.account ? accountActions(r) : createLoginActions(r)) },
+    ], rows, "No patients match."));
+  }
+  const reload = () => quiet(runSearch());
+  function accountActions(r) {
+    const u = r.account;
+    return disclosure("Manage account",
+      h("div", { class: "row" },
+        h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/patient-accounts/${u.id}/reset-password`),
+          () => `Password for ${u.username} reset to the default (${r.default_password}); they must change it at sign-in`).then(reload)) }, "Reset to default password"),
+        h("button", { onclick: () => { const pw = prompt(`New temporary password for ${u.username} (8+ characters)`); if (pw) quiet(act(panel(), () => POST(`/api/patient-accounts/${u.id}/reset-password`, { password: pw }),
+          `Password for ${u.username} reset; they must change it at sign-in`).then(reload)); } }, "Set temporary password"),
+        u.active
+          ? h("button", { class: "danger", onclick: () => { if (confirm(`Deactivate ${u.username}? They will no longer be able to sign in.`)) quiet(act(panel(), () => POST(`/api/patient-accounts/${u.id}/deactivate`), `${u.username} deactivated`).then(reload)); } }, "Deactivate")
+          : h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/patient-accounts/${u.id}/reactivate`), `${u.username} reactivated`).then(reload)) }, "Reactivate")));
+  }
+  function createLoginActions(r) {
+    return h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/patients/${r.patient.id}/account`),
+      (x) => `Login created: ${x.account.username} (password ${r.default_password})`).then(reload)) }, "Create login");
   }
   async function showPatient(id) {
     const p = await GET(`/api/patients/${id}`);
     const form = patientForm(p);
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
-      await quiet(act(panel(), () => PATCH(`/api/patients/${id}`, formData(form)), "Patient updated").then(() => { showPatient(id); runSearch(); }));
+      await quiet(act(panel(), () => PATCH(`/api/patients/${id}`, formData(form)), (x) => `Saved changes to ${x.full_name}`).then(() => { showPatient(id); runSearch(); }));
     });
     const allergyForm = h("form", { class: "form" },
       field("Substance", input("substance", { required: true, placeholder: "e.g. penicillin" })),
@@ -331,7 +428,7 @@ VIEWS.patients = async (el, refresh) => {
       h("button", { type: "submit" }, "Add allergy"));
     allergyForm.addEventListener("submit", async (e) => {
       e.preventDefault();
-      await quiet(act(panel(), () => POST(`/api/patients/${id}/allergies`, formData(allergyForm)), "Allergy recorded").then(() => showPatient(id)));
+      await quiet(act(panel(), () => POST(`/api/patients/${id}/allergies`, formData(allergyForm)), (x) => `Allergy recorded for ${x.full_name}`).then(() => showPatient(id)));
     });
     put(detail, h("div", { class: "card" },
       h("h3", {}, p.full_name), h("p", { class: "muted small mono" }, p.id), form,
@@ -340,7 +437,7 @@ VIEWS.patients = async (el, refresh) => {
         { title: "Substance", render: (a) => a.substance },
         { title: "Reaction", render: (a) => a.reaction },
         { title: "Severity", render: (a) => badge(a.severity, { SEVERE: "HIGH", MODERATE: "MODERATE", MILD: "LOW" }[a.severity]) },
-        { title: "", render: (a) => h("button", { class: "danger", onclick: () => quiet(act(panel(), () => DEL(`/api/patients/${id}/allergies/${encodeURIComponent(a.substance)}`), "Allergy removed").then(() => showPatient(id))) }, "Remove") },
+        { title: "", render: (a) => h("button", { class: "danger", onclick: () => quiet(act(panel(), () => DEL(`/api/patients/${id}/allergies/${encodeURIComponent(a.substance)}`), `Allergy removed: ${a.substance}`).then(() => showPatient(id))) }, "Remove") },
       ], p.allergies, "No known allergies recorded."), disclosure("Add allergy", allergyForm)));
   }
   search.addEventListener("input", () => quiet(runSearch()));
@@ -348,7 +445,28 @@ VIEWS.patients = async (el, refresh) => {
   const newForm = patientForm();
   newForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    await quiet(act(panel(), () => POST("/api/patients", formData(newForm)), (p) => `Created ${p.full_name}`).then((p) => { newForm.reset(); runSearch(); showPatient(p.id); }));
+    await quiet(act(panel(), () => POST("/api/patients", formData(newForm)), (p) => `Patient created: ${p.full_name}`).then((p) => { newForm.reset(); runSearch(); showPatient(p.id); }));
+  });
+
+  // Add patient account: the patient record and its login in one step.
+  const accountForm = patientForm();
+  const submit = accountForm.querySelector("button[type=submit]");
+  submit.textContent = "Create patient account";
+  const pwInput = input("password", { type: "text", autocomplete: "off", minlength: 8 });
+  const defaultPw = () => `Patient${(accountForm.elements.namedItem("first_name").value.trim().split(" ")[0]) || "<FirstName>"}`;
+  const showDefault = () => { pwInput.placeholder = `Default: ${defaultPw()}`; };
+  accountForm.insertBefore(field("Username (optional)", input("username", { placeholder: "Default: first.last", autocomplete: "off" })), submit);
+  accountForm.insertBefore(field("Password (leave blank for the default)", pwInput), submit);
+  accountForm.insertBefore(h("p", { class: "muted small wide" }, "The patient will be asked to choose their own password the first time they sign in."), submit);
+  accountForm.elements.namedItem("first_name").addEventListener("input", showDefault);
+  showDefault();
+  accountForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const data = formData(accountForm);
+    const shownDefault = defaultPw();
+    await quiet(act(panel(), () => POST("/api/patient-accounts", data),
+      (r) => `Patient account created: ${r.account.username}, password ${r.password_was_default ? shownDefault : "as entered"}`)
+      .then((r) => { accountForm.reset(); showDefault(); runSearch(); showPatient(r.patient.id); }));
   });
 
   const prescribers = await GET("/api/prescribers");
@@ -359,11 +477,12 @@ VIEWS.patients = async (el, refresh) => {
     h("button", { type: "submit" }, "Add prescriber"));
   prescriberForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    await quiet(act(panel(), () => POST("/api/prescribers", formData(prescriberForm)), "Prescriber added").then(refresh));
+    await quiet(act(panel(), () => POST("/api/prescribers", formData(prescriberForm)), (x) => `Prescriber added: ${x.name}`).then(refresh));
   });
 
-  add(el, h("h2", {}, "Patients & prescribers"), search, results, detail,
-    disclosure("Add patient", newForm),
+  add(el, h("h2", {}, "Patients & prescribers"),
+    canAccounts ? disclosure("Add patient account", accountForm) : disclosure("Add patient", newForm),
+    search, results, detail,
     disclosure("Prescribers",
       table([
         { title: "Name", render: (p) => p.name }, { title: "Licence", render: (p) => h("span", { class: "mono" }, p.license_number) },
@@ -417,7 +536,7 @@ async function moveRx(panel, rx, to, refresh) {
   const isReturn = rx.status === "AWAITING_VERIFICATION" && to === "DATA_ENTERED";
   const ask = isReturn ? NOTE_TARGETS.DATA_ENTERED_RETURN : (rx.status !== "ON_HOLD" || to === "CANCELLED") && NOTE_TARGETS[to];
   if (ask) { note = prompt(ask); if (!note) return; }
-  await quiet(act(panel, () => POST(`/api/prescriptions/${rx.id}/transition`, { to, note }), `${rx.id} → ${label(to)}`).then(refresh));
+  await quiet(act(panel, () => POST(`/api/prescriptions/${rx.id}/transition`, { to, note }), (x) => `${x.id} status: ${label(x.status)}`).then(refresh));
 }
 function transitionButtons(panel, rx, refresh) {
   return h("div", { class: "row" }, rx.allowed_transitions.map((to) => {
@@ -466,7 +585,7 @@ VIEWS.workflow = async (el, refresh) => {
     e.preventDefault();
     const data = formData(form);
     ["quantity", "daily_quantity", "refills_authorized"].forEach((k) => { data[k] = intOrNull(data[k]); });
-    await quiet(act(panel(), () => POST("/api/prescriptions", data), (rx) => `Created ${rx.id} (received)`).then(() => { form.reset(); load(); }));
+    await quiet(act(panel(), () => POST("/api/prescriptions", data), (rx) => `Prescription ${rx.id} created (status: Received)`).then(() => { form.reset(); load(); }));
   });
 
   add(el, h("h2", {}, "Prescriptions"),
@@ -485,7 +604,7 @@ function alertCard(panel, a, onResolved, guidance) {
     h("button", { class: "primary", type: "submit" }, "Record decision"));
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    await quiet(act(panel, () => POST(`/api/alerts/${a.id}/resolve`, formData(form)), "Decision recorded").then(onResolved));
+    await quiet(act(panel, () => POST(`/api/alerts/${a.id}/resolve`, formData(form)), (x) => `Alert ${x.id} resolved: ${label(x.resolution.outcome)}`).then(onResolved));
   });
   return h("div", { class: `card alert-${a.severity}` },
     h("div", { class: "row" }, badge(a.severity), h("strong", {}, label(a.alert_type)), h("span", { class: "muted small mono" }, `${a.id} · ${a.prescription_id}`)),
@@ -538,9 +657,9 @@ VIEWS.refill_review = async (el, refresh) => {
       h("div", { class: "row" }, h("strong", { class: "mono" }, r.id), badge(r.status, ""), h("span", {}, `${r.patient} — ${r.medication}`)),
       kv({ Prescription: r.prescription_id, "Refills remaining": r.refills_remaining, Pickup: r.pickup_branch, Requested: dt(r.created_at), "Patient note": r.patient_note }),
       h("div", { class: "row" },
-        r.status === "SUBMITTED" ? h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/refills/${r.id}/start-review`), "Review started").then(refresh)) }, "Start review") : null,
-        h("button", { class: "primary", onclick: () => quiet(act(panel(), () => POST(`/api/refills/${r.id}/approve`), (x) => `Approved; fill ${x.fill_prescription_id} created`).then(refresh)) }, "Approve"),
-        h("button", { class: "danger", onclick: () => { const reason = prompt("Reason for not approving"); if (reason) quiet(act(panel(), () => POST(`/api/refills/${r.id}/reject`, { reason }), "Rejected").then(refresh)); } }, "Reject"))))
+        r.status === "SUBMITTED" ? h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/refills/${r.id}/start-review`), `Refill ${r.id} status: Under review`).then(refresh)) }, "Start review") : null,
+        h("button", { class: "primary", onclick: () => quiet(act(panel(), () => POST(`/api/refills/${r.id}/approve`), (x) => `Refill ${x.id} approved; prescription ${x.fill_prescription_id} created`).then(refresh)) }, "Approve"),
+        h("button", { class: "danger", onclick: () => { const reason = prompt("Reason for not approving"); if (reason) quiet(act(panel(), () => POST(`/api/refills/${r.id}/reject`, { reason }), `Refill ${r.id} rejected`).then(refresh)); } }, "Reject"))))
       : h("p", { class: "muted" }, "No refill requests waiting."));
 };
 
@@ -587,10 +706,8 @@ VIEWS.products = async (el, refresh) => {
       reorder_point: intOrNull(f.reorder_point) ?? 0, safety_stock: intOrNull(f.safety_stock) ?? 0,
       lead_time_days: intOrNull(f.lead_time_days) ?? 7, max_daily_quantity: intOrNull(f.max_daily_quantity),
     };
-    const main = panel();
-    // refresh() redraws the panel (and its message area), so show the hint after it.
-    await quiet(act(main, () => POST("/api/products", body))
-      .then((p) => refresh().then(() => flash(main, `Added ${p.name}. Use Receive stock to record its first delivery.`, "ok"))));
+    await quiet(act(panel(), () => POST("/api/products", body),
+      (p) => `Added ${p.name} to the catalogue. Use Receive stock or Modify stock to record its first delivery.`).then(refresh));
   });
 
   add(el, h("h2", {}, "Products"),
@@ -643,7 +760,7 @@ VIEWS.receive = async (el, refresh) => {
   manual.addEventListener("submit", async (e) => {
     e.preventDefault();
     const data = formData(manual); data.quantity = intOrNull(data.quantity);
-    await quiet(act(panel(), () => POST("/api/inventory/receive", data), "Received").then(() => manual.reset()));
+    await quiet(act(panel(), () => POST("/api/inventory/receive", data), (lot) => `Received ${data.quantity} × lot ${lot.lot_number} (now ${lot.quantity_on_hand} on hand)`).then(() => manual.reset()));
   });
 
   const yy = String(new Date().getFullYear() + 1).slice(2);
@@ -665,8 +782,10 @@ VIEWS.inventory = async (el) => {
     { title: "Reorder point", num: true, render: (r) => r.reorder_point },
     { title: "Expired on shelf", num: true, render: (r) => r.expired_on_shelf || "" },
     { title: "Lots", render: (r) => r.lots.length ? disclosure(`View lots (${r.lots.length})`,
-      r.lots.map((l) => h("div", { class: "small" }, `${l.lot_number}: ${l.quantity_on_hand} units · expires ${l.expiry_date}`))) : "—" },
-  ], rows));
+      r.lots.map((l) => h("div", { class: `small ${l.expired ? "muted" : ""}` },
+        `${l.lot_number}: ${l.quantity_on_hand} units · expires ${l.expiry_date} `, queueBadge(l)))) : "—" },
+  ], rows),
+  h("p", { class: "muted small" }, "Lots leave the shelf in queue order: soonest expiry first. Expired lots are pushed out of the queue and can no longer be sold."));
 };
 
 // ------------------------------------------------- modify stock (direct add / remove)
@@ -674,11 +793,7 @@ const REMOVE_REASONS = ["Damaged", "Expired", "Count correction", "Returned to s
 VIEWS.stock_adjust = async (el, refresh) => {
   const panel = () => el.closest(".main");
   const rows = await GET("/api/stock-adjust");
-  // Run an adjustment, redraw the table, then show the result (refresh() clears the message area).
-  const run = (fn, message) => {
-    const main = panel();
-    return quiet(act(main, fn).then((res) => refresh().then(() => flash(main, message(res), "ok"))));
-  };
+  const run = (fn, message) => quiet(act(panel(), fn, message).then(refresh));
   const productName = (p) => `${p.name} ${p.strength}`;
 
   const addForm = h("form", { class: "form" },
@@ -721,7 +836,8 @@ VIEWS.stock_adjust = async (el, refresh) => {
         table([
           { title: "Lot", render: (l) => h("span", { class: "mono" }, l.lot_number) },
           { title: "Units", num: true, render: (l) => l.quantity_on_hand },
-          { title: "Expires", render: (l) => l.expired ? [l.expiry_date, " ", badge("Expired", "HIGH")] : l.expiry_date },
+          { title: "Expires", render: (l) => l.expiry_date },
+          { title: "Queue", render: (l) => queueBadge(l) },
           { title: "", render: (l) => removeForm(r.product, l) },
         ], r.lots),
         r.on_hand ? h("div", {}, h("p", { class: "small muted" }, "Or remove from sellable stock, soonest expiry first:"), removeForm(r.product, null)) : null)
@@ -831,10 +947,10 @@ VIEWS.purchase_orders = async (el, refresh) => {
       pending ? h("div", { class: "row" }, reason,
         h("button", { class: "primary", onclick: () => {
           const quantities = {}; qtyInputs.forEach((inp, id) => { quantities[id] = intOrNull(inp.value); });
-          quiet(act(panel(), () => POST(`/api/purchase-orders/${po.id}/approve`, { quantities, reason: reason.value || null }), (x) => `${x.id} ${label(x.decision.decision)}`).then(refresh));
+          quiet(act(panel(), () => POST(`/api/purchase-orders/${po.id}/approve`, { quantities, reason: reason.value || null }), (x) => `Order ${x.id} ${label(x.decision.decision).toLowerCase()} (status: ${label(x.status)})`).then(refresh));
         } }, "Approve"),
-        h("button", { class: "danger", onclick: () => quiet(act(panel(), () => POST(`/api/purchase-orders/${po.id}/reject`, { reason: reason.value }), "Rejected").then(refresh)) }, "Reject")) : null,
-      po.status === "APPROVED" ? h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/purchase-orders/${po.id}/received`), "Marked as received").then(refresh)) }, "Mark received") : null));
+        h("button", { class: "danger", onclick: () => quiet(act(panel(), () => POST(`/api/purchase-orders/${po.id}/reject`, { reason: reason.value }), `Order ${po.id} rejected`).then(refresh)) }, "Reject")) : null,
+      po.status === "APPROVED" ? h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/purchase-orders/${po.id}/received`), `Order ${po.id} marked as received`).then(refresh)) }, "Mark received") : null));
   }
 };
 
@@ -863,7 +979,7 @@ VIEWS.suppliers = async (el, refresh) => {
     const addForm = supplierForm();
     addForm.addEventListener("submit", async (e) => {
       e.preventDefault();
-      await quiet(act(panel(), () => POST("/api/suppliers", formData(addForm)), (s) => `Added ${s.name}`).then(refresh));
+      await quiet(act(panel(), () => POST("/api/suppliers", formData(addForm)), (s) => `Supplier added: ${s.name}`).then(refresh));
     });
     add(el, disclosure("Add supplier", addForm));
   }
@@ -877,12 +993,12 @@ VIEWS.suppliers = async (el, refresh) => {
     priceForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const { product_id, price } = formData(priceForm);
-      await quiet(act(panel(), () => POST(`/api/suppliers/${s.id}/prices`, { product_id, unit_cost_cents: centsFromInput(price) }), "Price saved").then(refresh));
+      await quiet(act(panel(), () => POST(`/api/suppliers/${s.id}/prices`, { product_id, unit_cost_cents: centsFromInput(price) }), `Price saved for ${s.name}`).then(refresh));
     });
     const editForm = supplierForm(s);
     editForm.addEventListener("submit", async (e) => {
       e.preventDefault();
-      await quiet(act(panel(), () => PATCH(`/api/suppliers/${s.id}`, formData(editForm)), "Supplier updated").then(refresh));
+      await quiet(act(panel(), () => PATCH(`/api/suppliers/${s.id}`, formData(editForm)), (x) => `Saved changes to ${x.name}`).then(refresh));
     });
     add(el, h("div", { class: "card" },
       h("div", { class: "stack" },
@@ -894,12 +1010,12 @@ VIEWS.suppliers = async (el, refresh) => {
             { title: "Supplier price", num: true, render: (p) => money(p.unit_cost_cents) },
             { title: "Default cost", num: true, render: (p) => money(defaultCost.get(p.product_id)) },
             { title: "Updated", render: (p) => dt(p.updated_at) },
-            canEdit ? { title: "", render: (p) => h("button", { class: "danger", onclick: () => quiet(act(panel(), () => DEL(`/api/suppliers/${s.id}/prices/${p.product_id}`), "Price removed").then(refresh)) }, "Remove price") } : null,
+            canEdit ? { title: "", render: (p) => h("button", { class: "danger", onclick: () => quiet(act(panel(), () => DEL(`/api/suppliers/${s.id}/prices/${p.product_id}`), `Price removed: ${p.product_name || p.product_id}`).then(refresh)) }, "Remove price") } : null,
           ].filter(Boolean), s.prices, "No prices listed yet."),
           canEdit && products.length ? priceForm : null),
         canEdit ? disclosure("Manage supplier", editForm, s.active
-          ? h("button", { class: "danger", onclick: () => { if (confirm(`Deactivate ${s.name}? Existing orders keep their supplier name.`)) quiet(act(panel(), () => POST(`/api/suppliers/${s.id}/deactivate`), "Deactivated").then(refresh)); } }, "Deactivate")
-          : h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/suppliers/${s.id}/reactivate`), "Reactivated").then(refresh)) }, "Reactivate")) : null)));
+          ? h("button", { class: "danger", onclick: () => { if (confirm(`Deactivate ${s.name}? Existing orders keep their supplier name.`)) quiet(act(panel(), () => POST(`/api/suppliers/${s.id}/deactivate`), `${s.name} deactivated`).then(refresh)); } }, "Deactivate")
+          : h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/suppliers/${s.id}/reactivate`), `${s.name} reactivated`).then(refresh)) }, "Reactivate")) : null)));
   }
 
 };
@@ -929,7 +1045,7 @@ VIEWS.orders = async (el, refresh) => {
       h("div", { class: "row" }, method, amount,
         h("button", { class: "primary", onclick: () => quiet(act(panel(), () => POST("/api/sales/prescription", {
           prescription_id: o.prescription_id, method: method.value, amount_tendered_cents: method.value === "CASH" ? centsFromInput(amount.value) : null,
-        }), (r) => `Paid. Receipt ${r.receipt_number}`).then((r) => { state.lastReceipt = r; refresh(); })) }, "Record payment"))));
+        }), (r) => `Payment of ${money(r.total_cents)} recorded; ${o.prescription_id} picked up. Receipt ${r.receipt_number}`).then((r) => { state.lastReceipt = r; refresh(); })) }, "Record payment"))));
   }
 };
 
@@ -951,7 +1067,7 @@ VIEWS.sales = async (el, refresh) => {
       h("button", { class: "primary", onclick: () => {
         const items = [...lines.querySelectorAll(".line")].map((l) => ({ product_id: l.querySelector("select").value, quantity: intOrNull(l.querySelector("input").value) }));
         quiet(act(panel(), () => POST("/api/sales/otc", { items, method: method.value, amount_tendered_cents: method.value === "CASH" ? centsFromInput(amount.value) : null }),
-          (r) => `Sale recorded. Receipt ${r.receipt_number}`).then((r) => put(out, receiptView(r))));
+          (r) => `Sale of ${money(r.total_cents)} recorded. Receipt ${r.receipt_number}${r.change_cents ? `, change ${money(r.change_cents)}` : ""}`).then((r) => put(out, receiptView(r))));
       } }, "Record sale")), out);
 };
 
@@ -1051,7 +1167,7 @@ VIEWS.refills = async (el, refresh) => {
     put(flow, h("h2", {}, "Review refill request"),
       h("div", { class: "tile" }, `${m.medication} — ${m.prescription_id}`, h("small", {}, `Pickup: ${branch.value}`)),
       field("Pickup branch", branch), note,
-      h("button", { class: "tile primary", onclick: () => quiet(act(panel(), () => POST("/api/me/refills", { prescription_id: m.prescription_id, pickup_branch: branch.value, note: note.value || null })).then(submittedScreen)) }, "Submit request"),
+      h("button", { class: "tile primary", onclick: () => quiet(act(panel(), () => POST("/api/me/refills", { prescription_id: m.prescription_id, pickup_branch: branch.value, note: note.value || null }), (r) => `Refill request ${r.id} submitted`).then(submittedScreen)) }, "Submit request"),
       h("button", { class: "tile", onclick: chooseScreen }, "Back"));
     branch.addEventListener("change", () => { flow.querySelector(".tile small").textContent = `Pickup: ${branch.value}`; });
   }
@@ -1074,7 +1190,7 @@ VIEWS.refills = async (el, refresh) => {
       h("div", { class: "row" }, h("strong", { class: "mono" }, r.id), badge(r.status, r.status === "READY_FOR_PICKUP" ? "LOW" : r.status === "REJECTED" ? "HIGH" : ""), h("span", {}, r.medication)),
       h("p", {}, r.stage, r.rejection_reason ? ` — ${r.rejection_reason}` : ""),
       h("ul", { class: "timeline" }, r.timeline.map((t) => h("li", {}, `${dt(t.at)} — ${t.stage}`))),
-      r.can_cancel ? h("button", { class: "danger", onclick: () => quiet(act(panel(), () => POST(`/api/me/refills/${r.id}/cancel`), "Request cancelled").then(refresh)) }, "Cancel request") : null))
+      r.can_cancel ? h("button", { class: "danger", onclick: () => quiet(act(panel(), () => POST(`/api/me/refills/${r.id}/cancel`), `Refill request ${r.id} cancelled`).then(refresh)) }, "Cancel request") : null))
       : h("p", { class: "muted" }, "No refill requests yet."),
     h("h3", {}, "Track my orders"),
     orders.length ? orders.map((o) => h("details", { class: "card" },
@@ -1089,7 +1205,7 @@ VIEWS.notifications = async (el, refresh) => {
   const choice = select("channel", [["SMS", "SMS text message"], ["EMAIL", "Email"], ["IN_APP", "In-app only"]], { value: p.channel || "SMS" });
   add(el, h("h2", {}, "Notifications"),
     kv({ "Current channel": p.channel ? label(p.channel) : "Not chosen", Consent: p.consent_given ? `Given (policy ${p.policy_version})` : "Not given – no messages are sent" }),
-    h("div", { class: "row" }, choice, h("button", { class: "primary", onclick: () => quiet(act(panel(), () => POST("/api/me/notification-preferences/channel", { channel: choice.value }), "Channel saved").then(refresh)) }, "Save channel")),
+    h("div", { class: "row" }, choice, h("button", { class: "primary", onclick: () => quiet(act(panel(), () => POST("/api/me/notification-preferences/channel", { channel: choice.value }), `Notifications will be sent by ${label(choice.value)}`).then(refresh)) }, "Save channel")),
     !p.consent_given ? h("p", { class: "small muted" }, "To start receiving messages, open Communication consent.") : null,
     h("h3", {}, "Messages"),
     table([{ title: "When", render: (n) => dt(n.created_at) }, { title: "Subject", render: (n) => n.subject }, { title: "Message", render: (n) => n.message },

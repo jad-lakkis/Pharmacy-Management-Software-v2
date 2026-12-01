@@ -9,6 +9,7 @@ from ..domain.models import InventoryLot, LotAllocation, Product, StockMovement,
 from ..errors import ConflictError, NotFoundError, ValidationError
 from . import barcode
 from .context import Service, new_id
+from .stock_queue import StockQueue
 from .validation import optional_text, require_date, require_int, require_text
 
 P = Permission
@@ -191,18 +192,7 @@ class InventoryService(Service):
         """Every product with all its lots that still hold units, including
         expired ones, so they can be removed."""
         self.access.require(actor, P.INVENTORY_ADJUST)
-        today = self.clock.today()
-        rows = []
-        for product in self.repos.products.list():
-            lots = sorted((l for l in self.repos.lots.for_product(product.id) if l.quantity_on_hand > 0),
-                          key=lambda l: (l.expiry_date, l.received_at))
-            rows.append({
-                "product": product,
-                "on_hand": sum(l.quantity_on_hand for l in lots if l.expiry_date > today),
-                "expired_on_shelf": sum(l.quantity_on_hand for l in lots if l.expiry_date <= today),
-                "lots": [{**asdict(l), "expired": l.expiry_date <= today} for l in lots],
-            })
-        return rows
+        return [self._stock_row(product) for product in self.repos.products.list()]
 
     def add_stock(self, actor: User, product_id: str, lot_number: str, expiry_date: Any,
                   quantity: Any, note: Optional[str] = None) -> InventoryLot:
@@ -249,60 +239,55 @@ class InventoryService(Service):
         return {"product": product.name, "quantity": qty, "allocations": allocations,
                 "on_hand": self.on_hand(product.id)}
 
-    # ---- stock levels ----------------------------------------------------
+    # ---- stock queue and levels -------------------------------------------
+    def queue(self, product_id: str, today: Optional[date] = None) -> StockQueue:
+        """The product's stock queue (FEFO; expired lots pushed out)."""
+        return StockQueue(self.repos.lots.for_product(product_id), today or self.clock.today())
+
     def on_hand(self, product_id: str, today: Optional[date] = None) -> int:
-        """Sellable quantity: non-expired lots only."""
-        today = today or self.clock.today()
-        return sum(l.quantity_on_hand for l in self.repos.lots.for_product(product_id) if l.expiry_date > today)
+        """Sellable quantity: what is still in the queue."""
+        return self.queue(product_id, today).available()
+
+    def _stock_row(self, product: Product) -> dict[str, Any]:
+        queue = self.queue(product.id)
+        queued, excluded = list(queue), queue.excluded()
+        sellable = sum(l.quantity_on_hand for l in queued)
+        lots = [{**asdict(l), "queue_position": i, "expired": False} for i, l in enumerate(queued, start=1)]
+        lots += [{**asdict(l), "queue_position": None, "expired": True} for l in excluded]
+        return {
+            "product": product,
+            "on_hand": sellable,
+            "expired_on_shelf": sum(l.quantity_on_hand for l in excluded),
+            "reorder_point": product.reorder_point,
+            "below_reorder_point": sellable <= product.reorder_point,
+            "lots": lots,
+        }
 
     def stock_levels(self, actor: User) -> list[dict[str, Any]]:
         self.access.require(actor, P.INVENTORY_VIEW)
-        today = self.clock.today()
-        rows = []
-        for product in self.repos.products.list():
-            lots = sorted(self.repos.lots.for_product(product.id), key=lambda l: l.expiry_date)
-            sellable = sum(l.quantity_on_hand for l in lots if l.expiry_date > today)
-            expired = sum(l.quantity_on_hand for l in lots if l.expiry_date <= today)
-            rows.append({
-                "product": product,
-                "on_hand": sellable,
-                "expired_on_shelf": expired,
-                "reorder_point": product.reorder_point,
-                "below_reorder_point": sellable <= product.reorder_point,
-                "lots": [l for l in lots if l.quantity_on_hand > 0],
-            })
-        return rows
+        return [self._stock_row(product) for product in self.repos.products.list()]
 
     def allocate(self, actor: User, product_id: str, quantity: int, reason: MovementReason, reference: str) -> list[LotAllocation]:
-        """Deduct stock first-expiry-first-out from non-expired lots.
-
-        Internal: callers (dispensing, OTC sales) check their own permission.
-        Raises before writing anything if stock is insufficient.
+        """Pop ``quantity`` units off the product's stock queue: soonest
+        expiry first, expired lots never. Used by dispensing, sales and
+        stock removal (callers check their own permission). Raises before
+        writing anything if stock is insufficient.
         """
-        today = self.clock.today()
-        lots = sorted(
-            (l for l in self.repos.lots.for_product(product_id) if l.expiry_date > today and l.quantity_on_hand > 0),
-            key=lambda l: (l.expiry_date, l.received_at),
-        )
-        available = sum(l.quantity_on_hand for l in lots)
-        if available < quantity:
+        lots = {lot.id: lot for lot in self.repos.lots.for_product(product_id)}
+        queue = StockQueue(list(lots.values()), self.clock.today())
+        try:
+            allocations = queue.pop(quantity)  # mutates the lots in ``lots``
+        except ConflictError as exc:
             product = self.repos.products.get(product_id)
-            raise ConflictError(f"insufficient stock of {product.name}: {available} available, {quantity} needed")
-        remaining = quantity
-        allocations: list[LotAllocation] = []
+            raise ConflictError(f"insufficient stock of {product.name}: {exc.message}") from None
         now = self.clock.now()
-        for lot in lots:
-            if remaining == 0:
-                break
-            take = min(remaining, lot.quantity_on_hand)
-            lot.quantity_on_hand -= take
-            remaining -= take
+        for allocation in allocations:
+            lot = lots[allocation.lot_id]
             self.repos.lots.update(lot)
             self.repos.movements.add(StockMovement(
-                id=new_id("MOV"), product_id=product_id, lot_id=lot.id, delta=-take,
+                id=new_id("MOV"), product_id=product_id, lot_id=lot.id, delta=-allocation.quantity,
                 reason=reason, reference=reference, at=now, by=actor.id,
             ))
-            allocations.append(LotAllocation(lot.id, lot.lot_number, lot.expiry_date, take))
         return allocations
 
     # ---- alerts (US5.2) --------------------------------------------------
@@ -312,8 +297,9 @@ class InventoryService(Service):
         today = self.clock.today()
         alerts: list[dict[str, Any]] = []
         for product in self.repos.products.list():
-            lots = self.repos.lots.for_product(product.id)
-            on_hand = sum(l.quantity_on_hand for l in lots if l.expiry_date > today)
+            queue = self.queue(product.id, today)
+            lots = list(queue) + queue.excluded()
+            on_hand = queue.available()
             if on_hand == 0:
                 alerts.append({
                     "type": "OUT_OF_STOCK", "severity": "HIGH", "product_id": product.id,

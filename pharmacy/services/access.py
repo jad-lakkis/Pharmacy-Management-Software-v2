@@ -25,11 +25,11 @@ ROLE_DEFAULTS: dict[Role, frozenset[Permission]] = {
     }),
     Role.PHARMACIST: frozenset({
         P.PATIENT_READ, P.PATIENT_WRITE, P.CLINICAL_READ, P.RX_VIEW, P.RX_ENTER, P.RX_VERIFY,
-        P.RX_DISPENSE, P.ALERT_RESOLVE, P.REFILL_REVIEW, P.INVENTORY_VIEW,
+        P.RX_DISPENSE, P.ALERT_RESOLVE, P.REFILL_REVIEW, P.INVENTORY_VIEW, P.PATIENT_ACCOUNTS,
     }),
     Role.TECHNICIAN: frozenset({
         P.PATIENT_READ, P.PATIENT_WRITE, P.RX_VIEW, P.RX_ENTER, P.RX_DISPENSE,
-        P.INVENTORY_VIEW, P.INVENTORY_RECEIVE, P.INVENTORY_ADJUST,
+        P.INVENTORY_VIEW, P.INVENTORY_RECEIVE, P.INVENTORY_ADJUST, P.PATIENT_ACCOUNTS,
     }),
     Role.CASHIER: frozenset({P.RX_VIEW, P.SALES_RECORD}),
     Role.PATIENT: frozenset({P.REFILL_REQUEST, P.NOTIFY_PREFS}),
@@ -84,6 +84,13 @@ def hash_password(password: str, salt: Optional[str] = None) -> tuple[str, str]:
 def _check_password_strength(password: str) -> None:
     if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH:
         raise ValidationError(f"password must be at least {MIN_PASSWORD_LENGTH} characters")
+
+
+def _check_own_password_strength(password: str) -> None:
+    """Rules for a password the user picks for themselves."""
+    _check_password_strength(password)
+    if not any(c.isalpha() for c in password) or not any(c.isdigit() for c in password):
+        raise ValidationError("password must contain at least one letter and one digit")
 
 
 class AccessService(Service):
@@ -151,10 +158,21 @@ class AccessService(Service):
         role: Role | str,
         password: str,
         patient_id: Optional[str] = None,
+        must_change_password: Optional[bool] = None,
     ) -> User:
-        """Create a login. ``actor=None`` is only for bootstrap seeding."""
+        """Create a login. ``actor=None`` is only for bootstrap seeding.
+
+        Unless told otherwise, an account created by someone else must
+        choose its own password at first sign-in."""
         if actor is not None:
             self.require(actor, P.MANAGE_USERS)
+        if must_change_password is None:
+            must_change_password = actor is not None
+        return self._create_user(actor, username, display_name, role, password, patient_id, must_change_password)
+
+    def _create_user(self, actor: Optional[User], username: str, display_name: str, role: Role | str,
+                     password: str, patient_id: Optional[str], must_change_password: bool) -> User:
+        """Create a login without a permission check; callers check."""
         username = require_text(username, "username", 40, 3).lower()
         if not username.replace(".", "").replace("_", "").replace("-", "").isalnum():
             raise ValidationError("username may contain letters, digits, '.', '_' and '-' only")
@@ -181,6 +199,7 @@ class AccessService(Service):
             password_salt=salt,
             patient_id=patient_id if role == Role.PATIENT else None,
             created_at=self.clock.now(),
+            must_change_password=bool(must_change_password),
         )
         self.repos.users.add(user)
         self.audit.record(actor, "USER_CREATED", "User", user.id, {"username": username, "role": role.value})
@@ -253,14 +272,33 @@ class AccessService(Service):
         return user
 
     def reset_password(self, actor: User, user_id: str, new_password: str) -> User:
+        """Set someone's password. When an administrator sets another
+        user's password, that user must change it at next sign-in."""
         if actor.id != user_id:
             self.require(actor, P.MANAGE_USERS)
         _check_password_strength(new_password)
         user = self.repos.users.get(user_id)
-        user.password_hash, user.password_salt = hash_password(new_password)
-        self.repos.users.update(user)
-        self.audit.record(actor, "PASSWORD_RESET", "User", user.id)
+        self._set_password(actor, user, new_password, must_change=actor.id != user_id)
         return user
+
+    def change_own_password(self, user: User, current_password: str, new_password: str) -> User:
+        """The signed-in user picks a new password (also the forced
+        first-sign-in change). Clears ``must_change_password``."""
+        candidate, _ = hash_password(current_password if isinstance(current_password, str) else "", user.password_salt)
+        if not hmac.compare_digest(candidate, user.password_hash):
+            raise ValidationError("current password is incorrect")
+        _check_own_password_strength(new_password)
+        if new_password == current_password:
+            raise ValidationError("choose a password different from the current one")
+        self._set_password(user, user, new_password, must_change=False)
+        return user
+
+    def _set_password(self, actor: User, user: User, password: str, must_change: bool) -> None:
+        user.password_hash, user.password_salt = hash_password(password)
+        user.must_change_password = must_change
+        self.repos.users.update(user)
+        self.audit.record(actor, "PASSWORD_CHANGED" if actor.id == user.id else "PASSWORD_RESET", "User", user.id,
+                          {"must_change_password": must_change})
 
     # ---- helpers ---------------------------------------------------------
     def _check_permission_fits_account(self, user: User, permission: Permission) -> None:
@@ -292,4 +330,5 @@ def public_user(user: User) -> dict:
         "revoked_permissions": [p.value for p in user.revoked_permissions],
         "patient_id": user.patient_id,
         "created_at": user.created_at.isoformat() if user.created_at else None,
+        "must_change_password": user.must_change_password,
     }

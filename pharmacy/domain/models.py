@@ -53,6 +53,9 @@ class User:
     revoked_permissions: list[Permission] = field(default_factory=list)
     patient_id: Optional[str] = None
     created_at: Optional[datetime] = None
+    # Set when someone else chose the password (new account or reset); the
+    # user must pick their own before doing anything else.
+    must_change_password: bool = False
 
 
 # --------------------------------------------------------------------------

@@ -91,7 +91,7 @@ def _seed(app: PharmacyApp, clock: FixedClock, real_now: datetime) -> None:
     staff = {"owner": owner}
     for username in ("manager", "leila", "karim", "cashier"):
         pw, role, name = DEMO_ACCOUNTS[username]
-        staff[username] = app.access.create_user(owner, username, name, role, pw)
+        staff[username] = app.access.create_user(owner, username, name, role, pw, must_change_password=False)
     leila, karim, cashier = staff["leila"], staff["karim"], staff["cashier"]
 
     dr_saleh = app.patients.create_prescriber(karim, "Dr. Hala Saleh", "LB-MD-10422", "+961 1 350 000", "Cardiology", "Beirut Heart Clinic")
@@ -104,7 +104,7 @@ def _seed(app: PharmacyApp, clock: FixedClock, real_now: datetime) -> None:
     app.patients.add_allergy(karim, maya.id, "sulfa", "rash", "MILD")
 
     pw, role, name = DEMO_ACCOUNTS["maya"]
-    maya_user = app.access.create_user(owner, "maya", name, role, pw, patient_id=maya.id)
+    maya_user = app.access.create_user(owner, "maya", name, role, pw, patient_id=maya.id, must_change_password=False)
 
     # --- catalogue and reference data -----------------------------------
     products = {}

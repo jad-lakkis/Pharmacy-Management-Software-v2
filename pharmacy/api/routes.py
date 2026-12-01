@@ -15,7 +15,7 @@ from urllib.parse import unquote
 
 from ..domain.enums import Permission, Role
 from ..domain.models import Prescription, User
-from ..errors import AuthenticationError, NotFoundError, PharmacyError, ValidationError
+from ..errors import AuthenticationError, NotFoundError, PasswordChangeRequired, PharmacyError, ValidationError
 from ..repositories import codec
 from ..services import PharmacyApp
 from ..services.access import DASHBOARD_TASKS, ROLE_DEFAULTS, public_user
@@ -25,6 +25,8 @@ P = Permission
 SESSION_TTL = timedelta(hours=8)
 MAX_FAILED_LOGINS = 5
 LOCKOUT = timedelta(minutes=15)
+# The only endpoints a user who must change their password may call.
+PASSWORD_CHANGE_ALLOWED = frozenset({"/api/me", "/api/me/password", "/api/logout"})
 
 Handler = Callable[["Request"], Any]
 
@@ -113,6 +115,8 @@ class Api:
             try:
                 with self.app.transaction():
                     user = self._session_user(token) if auth else None
+                    if user is not None and user.must_change_password and path not in PASSWORD_CHANGE_ALLOWED:
+                        raise PasswordChangeRequired("choose a new password before continuing")
                     params = {k: unquote(v) for k, v in match.groupdict().items()}
                     result = handler(Request(user, params, query, body, token))
                 status = 200
@@ -214,6 +218,20 @@ class Api:
         r("POST", "/api/users/{id}/reactivate", lambda q: a.access.reactivate_user(q.user, q.params["id"]))
         r("POST", "/api/users/{id}/password", lambda q: a.access.reset_password(q.user, q.params["id"], q.b("password")))
         r("GET", "/api/permissions", self._permission_catalog)
+        r("POST", "/api/me/password", lambda q: self._me(a.access.change_own_password(
+            q.user, q.b("current_password"), q.b("new_password"))))
+
+        # Patient accounts (pharmacist / technician): patient logins only
+        r("GET", "/api/patient-accounts", lambda q: a.patient_accounts.list_accounts(q.user, q.q("q", "")))
+        r("POST", "/api/patient-accounts", lambda q: a.patient_accounts.create_account(
+            q.user, q.b("first_name"), q.b("last_name"), q.b("date_of_birth"), q.b("phone"), q.b("email"),
+            q.b("address"), q.b("username"), q.b("password")))
+        r("POST", "/api/patients/{id}/account", lambda q: a.patient_accounts.create_account_for_patient(
+            q.user, q.params["id"], q.b("username"), q.b("password")))
+        r("POST", "/api/patient-accounts/{id}/deactivate", lambda q: a.patient_accounts.deactivate(q.user, q.params["id"]))
+        r("POST", "/api/patient-accounts/{id}/reactivate", lambda q: a.patient_accounts.reactivate(q.user, q.params["id"]))
+        r("POST", "/api/patient-accounts/{id}/reset-password", lambda q: a.patient_accounts.reset_password(
+            q.user, q.params["id"], q.b("password")))
 
         # Patients and prescribers (US2.1, US2.2)
         r("GET", "/api/patients", lambda q: a.patients.search_patients(q.user, q.q("q", "")))
