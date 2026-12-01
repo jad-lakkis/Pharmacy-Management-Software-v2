@@ -18,6 +18,7 @@ class Permission(str, Enum):
     # Patients and prescribers (US2.1, US2.2)
     PATIENT_READ = "patients.read"
     PATIENT_WRITE = "patients.write"
+    PATIENT_ACCOUNTS = "patients.accounts"  # create and manage patient logins only
     CLINICAL_READ = "patients.clinical_read"
     # Prescription workflow (US3.1, US3.2)
     RX_VIEW = "rx.view"

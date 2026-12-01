@@ -45,3 +45,7 @@ class ConflictError(PharmacyError):
     """The action conflicts with existing data (duplicates, double payment...)."""
 
     status = 409
+
+
+class PasswordChangeRequired(PermissionDeniedError):
+    """The user must choose a new password before doing anything else."""

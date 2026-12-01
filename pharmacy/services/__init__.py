@@ -10,6 +10,7 @@ from .clinical_alerts import ClinicalAlertService
 from .context import ServiceContext
 from .inventory import InventoryService
 from .notifications import NotificationService
+from .patient_accounts import PatientAccountService
 from .patients import PatientService
 from .prescriptions import PrescriptionService
 from .purchasing import PurchasingService
@@ -34,6 +35,7 @@ class PharmacyApp:
         self.access = AccessService(ctx)
         ctx.access = self.access
         self.patients = PatientService(ctx)
+        self.patient_accounts = PatientAccountService(ctx, self.patients)
         self.inventory = InventoryService(ctx)
         self.alerts = ClinicalAlertService(ctx)
         self.prescriptions = PrescriptionService(ctx, self.alerts, self.inventory)

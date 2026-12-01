@@ -176,7 +176,7 @@ async function renderLogin(message) {
       state.token = res.token; store.set("token", res.token);
       state.me = res;
       state.task = null;
-      renderShell();
+      enterApp();
       toast(`Signed in as ${res.user.display_name}`, "info");
     } catch (err) { put(slot, h("div", { class: "flash error" }, err.message)); }
   });
@@ -196,12 +196,47 @@ async function renderLogin(message) {
 
 async function boot() {
   if (!state.token) return renderLogin();
-  try { state.me = await GET("/api/me"); renderShell(); } catch { /* logout() already shown */ }
+  try { state.me = await GET("/api/me"); enterApp(); } catch { /* logout() already shown */ }
+}
+
+// Accounts whose password was set by someone else must choose their own
+// before they can do anything (the server refuses every other request).
+function enterApp() {
+  if (state.me.user.must_change_password) renderPasswordChange();
+  else renderShell();
+}
+
+function renderPasswordChange() {
+  const form = h("form", { class: "form" },
+    field("Current password", input("current_password", { type: "password", autocomplete: "current-password", required: true, autofocus: true })),
+    field("New password", input("new_password", { type: "password", autocomplete: "new-password", required: true, minlength: 8 })),
+    field("Repeat new password", input("confirm", { type: "password", autocomplete: "new-password", required: true, minlength: 8 })),
+    h("button", { class: "primary", type: "submit" }, "Save new password"),
+    h("button", { type: "button", onclick: () => logout(false) }, "Sign out"));
+  const slot = h("div", { class: "flash-slot", role: "status" });
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const { current_password, new_password, confirm } = formData(form);
+    if (new_password !== confirm) { put(slot, h("div", { class: "flash error" }, "The new passwords do not match.")); return; }
+    try {
+      state.me = await act(null, () => POST("/api/me/password", { current_password, new_password }), "Password changed. Welcome!");
+      renderShell();
+    } catch (err) { put(slot, h("div", { class: "flash error" }, err.message)); }
+  });
+  put(root(), h("main", { class: "login" },
+    h("div", { class: "login-brand" },
+      h("span", { class: "login-mark", "aria-hidden": "true" }),
+      h("h1", {}, "Pharmacy Management"),
+      h("div", { class: "login-art", "aria-hidden": "true" })),
+    h("section", { class: "login-panel", "aria-labelledby": "pw-title" },
+      h("h2", { id: "pw-title" }, "Choose a new password"),
+      h("p", { class: "muted small" }, `Welcome, ${state.me.user.display_name}. Your password was set by the pharmacy, so you need to choose your own before continuing. Use at least 8 characters with a letter and a digit.`),
+      slot, form)));
 }
 
 const TASK_LABELS = {
   access: ["Users & access", "Manage user accounts and roles"],
-  patients: ["Patients & prescribers", "Find and update profiles"],
+  patients: ["Patients & prescribers", "Patient accounts, profiles and prescribers"],
   patient_record: ["Patient records", "Allergies and medication history"],
   workflow: ["Prescriptions", "Enter prescriptions and track their progress"],
   verification: ["Verify prescriptions", "Review prescriptions and clinical alerts"],
@@ -336,14 +371,48 @@ VIEWS.patients = async (el, refresh) => {
   const detail = h("div");
   const results = h("div");
   const search = input("q", { placeholder: "Search by name, phone or email" });
+  const canAccounts = has("patients.accounts");
   async function runSearch() {
-    const list = await GET(`/api/patients?q=${encodeURIComponent(search.value)}`);
+    const q = encodeURIComponent(search.value);
+    if (!canAccounts) {
+      const list = await GET(`/api/patients?q=${q}`);
+      put(results, table([
+        { title: "Patient", render: (p) => p.full_name },
+        { title: "Date of birth", render: (p) => p.date_of_birth },
+        { title: "Contact", render: (p) => [p.phone, p.email].filter(Boolean).join(" · ") },
+        { title: "", render: (p) => h("button", { onclick: () => showPatient(p.id) }, "Open") },
+      ], list, "No patients match."));
+      return;
+    }
+    // A cut-down Users & access: patient logins only, no roles or permissions.
+    const rows = await GET(`/api/patient-accounts?q=${q}`);
     put(results, table([
-      { title: "Patient", render: (p) => p.full_name },
-      { title: "Date of birth", render: (p) => p.date_of_birth },
-      { title: "Contact", render: (p) => [p.phone, p.email].filter(Boolean).join(" · ") },
-      { title: "", render: (p) => h("button", { onclick: () => showPatient(p.id) }, "Open") },
-    ], list, "No patients match."));
+      { title: "Patient", render: (r) => [h("div", {}, r.patient.full_name), h("div", { class: "muted small" }, r.patient.date_of_birth)] },
+      { title: "Account", render: (r) => r.account
+        ? [h("div", { class: "mono small" }, r.account.username),
+          !r.account.active ? badge("Deactivated", "HIGH") : r.account.must_change_password ? badge("Must change password", "MODERATE") : badge("Active", "LOW")]
+        : h("span", { class: "muted small" }, "No login") },
+      { title: "", render: (r) => h("div", { class: "row" },
+        h("button", { onclick: () => showPatient(r.patient.id) }, "Open record"),
+        r.account ? accountActions(r) : createLoginActions(r)) },
+    ], rows, "No patients match."));
+  }
+  const reload = () => quiet(runSearch());
+  function accountActions(r) {
+    const u = r.account;
+    return disclosure("Manage account",
+      h("div", { class: "row" },
+        h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/patient-accounts/${u.id}/reset-password`),
+          () => `Password for ${u.username} reset to the default (${r.default_password}); they must change it at sign-in`).then(reload)) }, "Reset to default password"),
+        h("button", { onclick: () => { const pw = prompt(`New temporary password for ${u.username} (8+ characters)`); if (pw) quiet(act(panel(), () => POST(`/api/patient-accounts/${u.id}/reset-password`, { password: pw }),
+          `Password for ${u.username} reset; they must change it at sign-in`).then(reload)); } }, "Set temporary password"),
+        u.active
+          ? h("button", { class: "danger", onclick: () => { if (confirm(`Deactivate ${u.username}? They will no longer be able to sign in.`)) quiet(act(panel(), () => POST(`/api/patient-accounts/${u.id}/deactivate`), `${u.username} deactivated`).then(reload)); } }, "Deactivate")
+          : h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/patient-accounts/${u.id}/reactivate`), `${u.username} reactivated`).then(reload)) }, "Reactivate")));
+  }
+  function createLoginActions(r) {
+    return h("button", { onclick: () => quiet(act(panel(), () => POST(`/api/patients/${r.patient.id}/account`),
+      (x) => `Login created: ${x.account.username} (password ${r.default_password})`).then(reload)) }, "Create login");
   }
   async function showPatient(id) {
     const p = await GET(`/api/patients/${id}`);
@@ -379,6 +448,27 @@ VIEWS.patients = async (el, refresh) => {
     await quiet(act(panel(), () => POST("/api/patients", formData(newForm)), (p) => `Patient created: ${p.full_name}`).then((p) => { newForm.reset(); runSearch(); showPatient(p.id); }));
   });
 
+  // Add patient account: the patient record and its login in one step.
+  const accountForm = patientForm();
+  const submit = accountForm.querySelector("button[type=submit]");
+  submit.textContent = "Create patient account";
+  const pwInput = input("password", { type: "text", autocomplete: "off", minlength: 8 });
+  const defaultPw = () => `Patient${(accountForm.elements.namedItem("first_name").value.trim().split(" ")[0]) || "<FirstName>"}`;
+  const showDefault = () => { pwInput.placeholder = `Default: ${defaultPw()}`; };
+  accountForm.insertBefore(field("Username (optional)", input("username", { placeholder: "Default: first.last", autocomplete: "off" })), submit);
+  accountForm.insertBefore(field("Password (leave blank for the default)", pwInput), submit);
+  accountForm.insertBefore(h("p", { class: "muted small wide" }, "The patient will be asked to choose their own password the first time they sign in."), submit);
+  accountForm.elements.namedItem("first_name").addEventListener("input", showDefault);
+  showDefault();
+  accountForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const data = formData(accountForm);
+    const shownDefault = defaultPw();
+    await quiet(act(panel(), () => POST("/api/patient-accounts", data),
+      (r) => `Patient account created: ${r.account.username}, password ${r.password_was_default ? shownDefault : "as entered"}`)
+      .then((r) => { accountForm.reset(); showDefault(); runSearch(); showPatient(r.patient.id); }));
+  });
+
   const prescribers = await GET("/api/prescribers");
   const prescriberForm = h("form", { class: "form" },
     field("Name", input("name", { required: true })),
@@ -390,8 +480,9 @@ VIEWS.patients = async (el, refresh) => {
     await quiet(act(panel(), () => POST("/api/prescribers", formData(prescriberForm)), (x) => `Prescriber added: ${x.name}`).then(refresh));
   });
 
-  add(el, h("h2", {}, "Patients & prescribers"), search, results, detail,
-    disclosure("Add patient", newForm),
+  add(el, h("h2", {}, "Patients & prescribers"),
+    canAccounts ? disclosure("Add patient account", accountForm) : disclosure("Add patient", newForm),
+    search, results, detail,
     disclosure("Prescribers",
       table([
         { title: "Name", render: (p) => p.name }, { title: "Licence", render: (p) => h("span", { class: "mono" }, p.license_number) },
