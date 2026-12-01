@@ -17,11 +17,11 @@ P = Permission
 ROLE_DEFAULTS: dict[Role, frozenset[Permission]] = {
     Role.OWNER: frozenset({
         P.MANAGE_USERS, P.REPORTS_VIEW, P.AUDIT_VIEW, P.PURCHASE_VIEW, P.PURCHASE_DECIDE,
-        P.INVENTORY_VIEW, P.INVENTORY_ALERTS, P.PRODUCT_MANAGE,
+        P.INVENTORY_VIEW, P.INVENTORY_ALERTS, P.PRODUCT_MANAGE, P.INVENTORY_ADJUST,
     }),
     Role.MANAGER: frozenset({
         P.INVENTORY_VIEW, P.INVENTORY_ALERTS, P.PRODUCT_MANAGE, P.PURCHASE_VIEW,
-        P.PURCHASE_DECIDE, P.REPORTS_VIEW,
+        P.PURCHASE_DECIDE, P.REPORTS_VIEW, P.INVENTORY_ADJUST,
     }),
     Role.PHARMACIST: frozenset({
         P.PATIENT_READ, P.PATIENT_WRITE, P.CLINICAL_READ, P.RX_VIEW, P.RX_ENTER, P.RX_VERIFY,
@@ -29,7 +29,7 @@ ROLE_DEFAULTS: dict[Role, frozenset[Permission]] = {
     }),
     Role.TECHNICIAN: frozenset({
         P.PATIENT_READ, P.PATIENT_WRITE, P.RX_VIEW, P.RX_ENTER, P.RX_DISPENSE,
-        P.INVENTORY_VIEW, P.INVENTORY_RECEIVE,
+        P.INVENTORY_VIEW, P.INVENTORY_RECEIVE, P.INVENTORY_ADJUST,
     }),
     Role.CASHIER: frozenset({P.RX_VIEW, P.SALES_RECORD}),
     Role.PATIENT: frozenset({P.REFILL_REQUEST, P.NOTIFY_PREFS}),
@@ -56,6 +56,7 @@ DASHBOARD_TASKS: tuple[DashboardTask, ...] = (
     DashboardTask("products", "Products", P.PRODUCT_MANAGE, "Add new medicines and see the product catalogue"),
     DashboardTask("receive", "Check by Bar Code", P.INVENTORY_RECEIVE, "Scan lot and expiry when receiving stock"),
     DashboardTask("inventory", "Inventory", P.INVENTORY_VIEW, "Stock on hand by lot"),
+    DashboardTask("stock_adjust", "Modify stock", P.INVENTORY_ADJUST, "Add, remove and view stock directly"),
     DashboardTask("inventory_alerts", "Stock alerts", P.INVENTORY_ALERTS, "Low-stock and near-expiry alerts"),
     DashboardTask("reorder", "Recommended: Reorder", P.PURCHASE_VIEW, "Reorder suggestions with their calculation"),
     DashboardTask("purchase_orders", "Purchase Inventory", P.PURCHASE_DECIDE, "Approve, modify or reject purchase orders"),

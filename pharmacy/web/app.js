@@ -179,6 +179,7 @@ const TASK_LABELS = {
   verification: ["Verify prescriptions", "Review prescriptions and clinical alerts"],
   alert_form: ["Resolve an alert", "Record the decision and reason"],
   receive: ["Receive stock", "Scan or enter a lot and expiry date"],
+  stock_adjust: ["Modify stock", "Add, remove and view stock directly"],
   reorder: ["Reorder suggestions", "See what is running low and draft an order"],
   purchase_orders: ["Purchase orders", "Review orders and track deliveries"],
   orders: ["Orders awaiting payment", "Collect payment for dispensed prescriptions"],
@@ -666,6 +667,66 @@ VIEWS.inventory = async (el) => {
     { title: "Lots", render: (r) => r.lots.length ? disclosure(`View lots (${r.lots.length})`,
       r.lots.map((l) => h("div", { class: "small" }, `${l.lot_number}: ${l.quantity_on_hand} units · expires ${l.expiry_date}`))) : "—" },
   ], rows));
+};
+
+// ------------------------------------------------- modify stock (direct add / remove)
+const REMOVE_REASONS = ["Damaged", "Expired", "Count correction", "Returned to supplier", "Other"];
+VIEWS.stock_adjust = async (el, refresh) => {
+  const panel = () => el.closest(".main");
+  const rows = await GET("/api/stock-adjust");
+  // Run an adjustment, redraw the table, then show the result (refresh() clears the message area).
+  const run = (fn, message) => {
+    const main = panel();
+    return quiet(act(main, fn).then((res) => refresh().then(() => flash(main, message(res), "ok"))));
+  };
+  const productName = (p) => `${p.name} ${p.strength}`;
+
+  const addForm = h("form", { class: "form" },
+    field("Product", select("product_id", rows.map((r) => [r.product.id, productName(r.product)]))),
+    field("Lot number", input("lot_number", { required: true, class: "mono" })),
+    field("Expiry", input("expiry_date", { type: "date", required: true })),
+    field("Quantity", input("quantity", { type: "number", min: 1, required: true })),
+    field("Note (optional)", input("note", { placeholder: "e.g. found in back room" }), true),
+    h("button", { class: "primary", type: "submit" }, "Add stock"));
+  addForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const data = formData(addForm); data.quantity = intOrNull(data.quantity);
+    run(() => POST("/api/stock-adjust/add", data),
+      (lot) => `Added ${data.quantity} units to lot ${lot.lot_number} (lot now holds ${lot.quantity_on_hand}).`);
+  });
+
+  function removeForm(product, lot) {
+    const form = h("form", { class: "row" },
+      input("quantity", { type: "number", min: 1, max: lot ? lot.quantity_on_hand : null, required: true, class: "narrow", placeholder: "Qty", "aria-label": "Quantity to remove" }),
+      select("reason", lot && lot.expired ? ["Expired", ...REMOVE_REASONS.filter((r) => r !== "Expired")] : REMOVE_REASONS, { "aria-label": "Reason" }),
+      h("button", { class: "danger", type: "submit" }, lot ? "Remove" : "Remove (soonest expiry first)"));
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const data = formData(form);
+      const body = { product_id: product.id, quantity: intOrNull(data.quantity), reason: data.reason, lot_id: lot ? lot.id : null };
+      run(() => POST("/api/stock-adjust/remove", body),
+        (res) => `Removed ${res.quantity} × ${res.product} (${res.allocations.map((a) => `lot ${a.lot_number}: ${a.quantity}`).join(", ")}). ${res.on_hand} sellable units left.`);
+    });
+    return form;
+  }
+
+  add(el, h("h2", {}, "Modify stock"),
+    h("p", { class: "muted small" }, "Add or remove stock directly, without a scan or purchase order. Every change is recorded in the audit log."),
+    h("details", {}, h("summary", {}, "Add stock"), addForm),
+    table([
+      { title: "Product", render: (r) => productName(r.product) },
+      { title: "In stock", num: true, render: (r) => r.on_hand },
+      { title: "Expired on shelf", num: true, render: (r) => r.expired_on_shelf || "" },
+      { title: "Lots", render: (r) => r.lots.length ? disclosure(`View and remove (${r.lots.length} lots)`,
+        table([
+          { title: "Lot", render: (l) => h("span", { class: "mono" }, l.lot_number) },
+          { title: "Units", num: true, render: (l) => l.quantity_on_hand },
+          { title: "Expires", render: (l) => l.expired ? [l.expiry_date, " ", badge("Expired", "HIGH")] : l.expiry_date },
+          { title: "", render: (l) => removeForm(r.product, l) },
+        ], r.lots),
+        r.on_hand ? h("div", {}, h("p", { class: "small muted" }, "Or remove from sellable stock, soonest expiry first:"), removeForm(r.product, null)) : null)
+        : "No stock" },
+    ], rows, "No products yet."));
 };
 
 VIEWS.inventory_alerts = async (el, refresh) => {
