@@ -67,7 +67,7 @@ class ReportService(Service):
         today = self.clock.today()
         low, near = 0, 0
         for product in self.repos.products.list():
-            if self._inventory.on_hand(product.id, today) <= product.reorder_point:
+            if product.reorder_point is not None and self._inventory.on_hand(product.id, today) <= product.reorder_point:
                 low += 1
             near += sum(1 for l in self.repos.lots.for_product(product.id)
                         if l.quantity_on_hand > 0 and 0 < (l.expiry_date - today).days <= 90)
