@@ -64,6 +64,9 @@ const d = (s) => s ? String(s).slice(0, 10) : "";
 const label = (s) => String(s || "").replaceAll("_", " ").toLowerCase().replace(/^./, (m) => m.toUpperCase());
 const badge = (text, cls) => h("span", { class: `badge ${cls || text || ""}` }, label(text));
 const has = (perm) => state.me && state.me.permissions.includes(perm);
+// Where a lot sits in its product's stock queue (soonest expiry leaves first).
+const queueBadge = (l) => l.expired ? badge("Excluded (expired)", "HIGH")
+  : l.queue_position === 1 ? badge("Next out", "LOW") : h("span", { class: "muted small" }, `#${l.queue_position} in queue`);
 
 function table(columns, rows, empty = "Nothing to show.") {
   if (!rows.length) return h("p", { class: "muted" }, empty);
@@ -665,8 +668,10 @@ VIEWS.inventory = async (el) => {
     { title: "Reorder point", num: true, render: (r) => r.reorder_point },
     { title: "Expired on shelf", num: true, render: (r) => r.expired_on_shelf || "" },
     { title: "Lots", render: (r) => r.lots.length ? disclosure(`View lots (${r.lots.length})`,
-      r.lots.map((l) => h("div", { class: "small" }, `${l.lot_number}: ${l.quantity_on_hand} units · expires ${l.expiry_date}`))) : "—" },
-  ], rows));
+      r.lots.map((l) => h("div", { class: `small ${l.expired ? "muted" : ""}` },
+        `${l.lot_number}: ${l.quantity_on_hand} units · expires ${l.expiry_date} `, queueBadge(l)))) : "—" },
+  ], rows),
+  h("p", { class: "muted small" }, "Lots leave the shelf in queue order: soonest expiry first. Expired lots are pushed out of the queue and can no longer be sold."));
 };
 
 // ------------------------------------------------- modify stock (direct add / remove)
@@ -721,7 +726,8 @@ VIEWS.stock_adjust = async (el, refresh) => {
         table([
           { title: "Lot", render: (l) => h("span", { class: "mono" }, l.lot_number) },
           { title: "Units", num: true, render: (l) => l.quantity_on_hand },
-          { title: "Expires", render: (l) => l.expired ? [l.expiry_date, " ", badge("Expired", "HIGH")] : l.expiry_date },
+          { title: "Expires", render: (l) => l.expiry_date },
+          { title: "Queue", render: (l) => queueBadge(l) },
           { title: "", render: (l) => removeForm(r.product, l) },
         ], r.lots),
         r.on_hand ? h("div", {}, h("p", { class: "small muted" }, "Or remove from sellable stock, soonest expiry first:"), removeForm(r.product, null)) : null)
