@@ -109,18 +109,23 @@ class Prescriber:
 
 @dataclass
 class Product:
+    """Name, active ingredients, strength and customer price are required.
+    Everything else may be left empty (``None``) when the product is added;
+    a workflow that needs a missing value raises ``IncompleteProductError``
+    so the user is sent to fill it in first."""
+
     id: str
     name: str
-    gtin: str  # 14-digit GTIN, normalised
     ingredients: list[str]
     strength: str
-    dosage_form: str
     unit_price_cents: int
-    unit_cost_cents: int
+    gtin: Optional[str] = None  # 14-digit GTIN, normalised
+    dosage_form: Optional[str] = None
+    unit_cost_cents: Optional[int] = None
     requires_prescription: bool = True
-    reorder_point: int = 0
-    safety_stock: int = 0
-    lead_time_days: int = 7
+    reorder_point: Optional[int] = None
+    safety_stock: Optional[int] = None
+    lead_time_days: Optional[int] = None
     max_daily_quantity: Optional[int] = None
 
 

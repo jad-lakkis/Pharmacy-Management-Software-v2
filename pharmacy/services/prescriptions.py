@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any, Callable, Optional
 
+from .inventory import NEEDED_FOR_PRESCRIBING
 from ..domain.enums import (
     BLOCKING_ALERT_OUTCOMES,
     PRE_DISPENSE_STATUSES,
@@ -76,6 +77,8 @@ class PrescriptionService(Service):
     ) -> Prescription:
         self.access.require(actor, P.RX_ENTER)
         self.repos.patients.get(patient_id)
+        if product_id:
+            self._inventory.require_complete(str(product_id), NEEDED_FOR_PRESCRIBING)
         fields = self._clean_fields({
             "prescriber_id": prescriber_id, "product_id": product_id, "quantity": quantity,
             "daily_quantity": daily_quantity, "directions": directions,
@@ -240,6 +243,7 @@ class PrescriptionService(Service):
             raise InvalidTransitionError(f"{rx.id} was not verified by a user who may verify prescriptions")
         if self.clock.today() > rx.expires_on():
             raise InvalidTransitionError(f"{rx.id} expired on {rx.expires_on().isoformat()}")
+        self._inventory.require_complete(rx.product_id, NEEDED_FOR_PRESCRIBING)
         rx.allocations = self._inventory.allocate(actor, rx.product_id, rx.quantity, MovementReason.DISPENSE, rx.id)
         rx.dispensed_by, rx.dispensed_at = actor.id, self.clock.now()
 

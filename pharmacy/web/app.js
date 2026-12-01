@@ -10,7 +10,8 @@ const store = {
   del(k) { try { sessionStorage.removeItem(k); } catch { /* ignore */ } },
 };
 
-let state = { token: store.get("token"), me: null, task: store.get("task"), lastReceipt: null };
+let state = { token: store.get("token"), me: null, task: store.get("task"), lastReceipt: null,
+  completion: JSON.parse(store.get("completion") || "null") };
 
 class ApiError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -22,6 +23,7 @@ async function api(method, path, body) {
   const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && path !== "/api/login") { logout(true); }
+  if (!res.ok && data.type === "IncompleteProductError") requireProductDetails(data);
   if (!res.ok) throw new ApiError(res.status, data.error || `Request failed (${res.status})`);
   return data;
 }
@@ -148,8 +150,8 @@ const root = () => document.getElementById("app");
 
 function logout(expired) {
   if (state.token && !expired) { quiet(POST("/api/logout")); toast("Signed out", "info"); }
-  state = { token: null, me: null, task: null, lastReceipt: null };
-  store.del("token"); store.del("task");
+  state = { token: null, me: null, task: null, lastReceipt: null, completion: null };
+  store.del("token"); store.del("task"); store.del("completion");
   renderLogin(expired ? "Your session ended. Please sign in again." : null);
 }
 
@@ -264,6 +266,7 @@ function renderShell() {
       return h("button", {
         class: `tile ${t.key === state.task ? "active" : ""}`,
         "aria-current": t.key === state.task ? "page" : null,
+        disabled: !!state.completion,
         onclick: () => { state.task = t.key; store.set("task", t.key); renderShell(); },
       }, title, h("small", {}, description));
     }) : h("p", { class: "muted" }, "No tasks are assigned to your account."));
@@ -273,7 +276,77 @@ function renderShell() {
       h("span", { class: "muted small" }, `${me.user.username} · ${label(me.user.role)}`),
       h("button", { onclick: () => logout(false) }, "Sign out")),
     h("div", { class: "layout" }, home, main));
-  if (state.task) renderTask(main, state.task);
+  if (state.completion) renderProductCompletion(main);
+  else if (state.task) renderTask(main, state.task);
+}
+
+// ------------------------------------------------- missing product details
+// A workflow (purchase order, prescription...) needed product details that
+// were left empty. Send the user to fill them in before anything else.
+const PRODUCT_FIELDS = {
+  name: ["Name", "text"], ingredients: ["Active ingredients (comma separated)", "list"], strength: ["Strength", "text"],
+  unit_price_cents: ["Customer price per unit ($)", "money"], gtin: ["Barcode (GTIN)", "gtin"],
+  dosage_form: ["Dosage form", "text"], unit_cost_cents: ["Default purchase cost per unit ($)", "money"],
+  requires_prescription: ["Requires a prescription", "bool"], reorder_point: ["Reorder point", "int"],
+  safety_stock: ["Safety stock", "int"], lead_time_days: ["Supplier lead time (days)", "int"],
+  max_daily_quantity: ["Max units per day", "int"],
+};
+const PRODUCT_MISSING_CHECK = ["gtin", "dosage_form", "unit_cost_cents", "reorder_point", "safety_stock", "lead_time_days"];
+const productMissing = (p) => PRODUCT_MISSING_CHECK.filter((k) => p[k] === null || p[k] === undefined);
+const productTitle = (p) => [p.name, p.strength, p.dosage_form].filter(Boolean).join(" ");
+
+function requireProductDetails(data) {
+  state.completion = { product_id: data.product_id, product_name: data.product_name, missing: data.missing };
+  store.set("completion", JSON.stringify(state.completion));
+  if (state.me) renderShell();
+}
+
+// A form for the given product fields. Empty inputs are sent as null.
+function productFieldsForm(product, keys, { requireAll = false, submitText = "Save" } = {}) {
+  const inputs = keys.map((k) => {
+    const [text, kind] = PRODUCT_FIELDS[k];
+    const v = product[k];
+    const required = requireAll || ["name", "ingredients", "strength", "unit_price_cents"].includes(k);
+    if (kind === "bool") return h("label", { class: "wide row" }, input(k, { type: "checkbox", checked: v !== false }), text);
+    const attrs = kind === "money" ? { type: "number", min: "0", step: "0.01", value: v == null ? "" : (v / 100).toFixed(2) }
+      : kind === "int" ? { type: "number", min: k === "max_daily_quantity" ? 1 : 0, max: k === "lead_time_days" ? 365 : null, value: v ?? "" }
+      : kind === "list" ? { value: (v || []).join(", ") }
+      : kind === "gtin" ? { class: "mono", inputmode: "numeric", placeholder: "8, 12, 13 or 14 digits", value: v ?? "" }
+      : { value: v ?? "" };
+    return field(text, input(k, { ...attrs, required: required || null }));
+  });
+  const form = h("form", { class: "product-form" }, h("div", { class: "product-fields" }, inputs),
+    h("button", { class: "primary", type: "submit" }, submitText));
+  form.values = () => {
+    const f = formData(form);
+    const body = {};
+    for (const k of keys) {
+      const kind = PRODUCT_FIELDS[k][1];
+      body[k] = kind === "money" ? centsFromInput(f[k]) : kind === "int" ? intOrNull(f[k])
+        : kind === "list" ? (f[k] || "").split(",").map((x) => x.trim()).filter(Boolean)
+        : kind === "bool" ? !!f[k] : f[k];
+    }
+    return body;
+  };
+  return form;
+}
+
+function renderProductCompletion(main) {
+  const c = state.completion;
+  const form = productFieldsForm({}, c.missing, { requireAll: true, submitText: "Save and continue" });
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await act(main, () => PATCH(`/api/products/${c.product_id}`, form.values()),
+        `${c.product_name} details saved. You can carry on with what you were doing.`);
+      state.completion = null; store.del("completion");
+      renderShell();
+    } catch { /* toast already shown */ }
+  });
+  put(main, h("div", { class: "stack" },
+    h("h2", {}, `Complete ${c.product_name}`),
+    h("div", { class: "flash error" }, `${c.product_name} is missing details this task needs. Fill them in before continuing.`),
+    form));
 }
 
 async function renderTask(main, key) {
@@ -574,7 +647,7 @@ VIEWS.workflow = async (el, refresh) => {
   const form = h("form", { class: "form" },
     field("Patient", select("patient_id", patients.map((p) => [p.id, `${p.full_name} (${p.date_of_birth})`]))),
     field("Prescriber", select("prescriber_id", prescribers.map((p) => [p.id, p.name]))),
-    field("Medication", select("product_id", products.map((p) => [p.id, `${p.name} ${p.strength} ${p.dosage_form}`]))),
+    field("Medication", select("product_id", products.map((p) => [p.id, productTitle(p)]))),
     field("Quantity", input("quantity", { type: "number", min: 1, required: true })),
     field("Units per day", input("daily_quantity", { type: "number", min: 1, required: true })),
     field("Refills authorised", input("refills_authorized", { type: "number", min: 0, max: 11, value: 0 })),
@@ -670,9 +743,9 @@ VIEWS.products = async (el, refresh) => {
   const stockSettings = h("details", { class: "stock-settings" },
     h("summary", {}, "Stock settings"),
     h("div", { class: "product-fields" },
-      field("Reorder point", input("reorder_point", { type: "number", min: 0, value: 0 })),
-      field("Safety stock", input("safety_stock", { type: "number", min: 0, value: 0 })),
-      field("Supplier lead time (days)", input("lead_time_days", { type: "number", min: 0, max: 365, value: 7 }))));
+      field("Reorder point", input("reorder_point", { type: "number", min: 0 })),
+      field("Safety stock", input("safety_stock", { type: "number", min: 0 })),
+      field("Supplier lead time (days)", input("lead_time_days", { type: "number", min: 0, max: 365 }))));
   stockSettings.addEventListener("invalid", () => { stockSettings.open = true; }, true);
 
   const form = h("form", { class: "product-form" },
@@ -680,10 +753,10 @@ VIEWS.products = async (el, refresh) => {
       h("legend", {}, "Medicine details"),
       h("div", { class: "product-fields" },
         field("Name", input("name", { required: true, placeholder: "e.g. Metformin" })),
-        field("Barcode (GTIN)", input("gtin", { required: true, class: "mono", inputmode: "numeric", placeholder: "8, 12, 13 or 14 digits" })),
         field("Active ingredients", input("ingredients", { required: true, placeholder: "Separate multiple ingredients with commas" })),
         field("Strength", input("strength", { required: true, placeholder: "e.g. 500 mg" })),
-        field("Dosage form", input("dosage_form", { required: true, placeholder: "e.g. tablet" })),
+        field("Barcode (GTIN, optional)", input("gtin", { class: "mono", inputmode: "numeric", placeholder: "8, 12, 13 or 14 digits" })),
+        field("Dosage form (optional)", input("dosage_form", { placeholder: "e.g. tablet" })),
         field("Max units per day (optional)", input("max_daily_quantity", { type: "number", min: 1 })),
         h("label", { class: "wide row" },
           input("requires_prescription", { type: "checkbox", checked: true }),
@@ -692,7 +765,7 @@ VIEWS.products = async (el, refresh) => {
       h("legend", {}, "Pricing"),
       h("div", { class: "product-fields" },
         field("Customer price per unit ($)", input("unit_price", { type: "number", min: "0", step: "0.01", required: true })),
-        field("Default purchase cost per unit ($)", input("unit_cost", { type: "number", min: "0", step: "0.01", required: true })))),
+        field("Default purchase cost per unit ($, optional)", input("unit_cost", { type: "number", min: "0", step: "0.01" })))),
     stockSettings,
     h("button", { class: "primary", type: "submit" }, "Save medicine"));
   form.addEventListener("submit", async (e) => {
@@ -703,22 +776,34 @@ VIEWS.products = async (el, refresh) => {
       ingredients: (f.ingredients || "").split(",").map((s) => s.trim()).filter(Boolean),
       unit_price_cents: centsFromInput(f.unit_price), unit_cost_cents: centsFromInput(f.unit_cost),
       requires_prescription: f.requires_prescription,
-      reorder_point: intOrNull(f.reorder_point) ?? 0, safety_stock: intOrNull(f.safety_stock) ?? 0,
-      lead_time_days: intOrNull(f.lead_time_days) ?? 7, max_daily_quantity: intOrNull(f.max_daily_quantity),
+      reorder_point: intOrNull(f.reorder_point), safety_stock: intOrNull(f.safety_stock),
+      lead_time_days: intOrNull(f.lead_time_days), max_daily_quantity: intOrNull(f.max_daily_quantity),
     };
     await quiet(act(panel(), () => POST("/api/products", body),
       (p) => `Added ${p.name} to the catalogue. Use Receive stock or Modify stock to record its first delivery.`).then(refresh));
   });
 
+  function editor(p) {
+    const f = productFieldsForm(p, Object.keys(PRODUCT_FIELDS), { submitText: "Save changes" });
+    f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      await quiet(act(panel(), () => PATCH(`/api/products/${p.id}`, f.values()), (x) => `Saved changes to ${x.name}`).then(refresh));
+    });
+    return disclosure(productMissing(p).length ? "Complete details" : "Edit", f);
+  }
+
   add(el, h("h2", {}, "Products"),
+    h("p", { class: "muted small" }, "Only name, active ingredients, strength and customer price are required. Anything left empty must be filled in before a task that needs it (ordering, prescribing) can go ahead."),
     h("details", { class: "add-medicine" }, h("summary", {}, "Add medicine"), form),
     table([
-      { title: "Product", render: (p) => `${p.name} ${p.strength} ${p.dosage_form}` },
-      { title: "Barcode", render: (p) => h("span", { class: "mono small" }, p.gtin) },
+      { title: "Product", render: (p) => [productTitle(p), productMissing(p).length
+        ? [" ", h("span", { title: `Missing: ${productMissing(p).map((k) => PRODUCT_FIELDS[k][0]).join(", ")}` }, badge("Incomplete", "MODERATE"))] : null] },
+      { title: "Barcode", render: (p) => p.gtin ? h("span", { class: "mono small" }, p.gtin) : h("span", { class: "muted small" }, "—") },
       { title: "Customer price", num: true, render: (p) => money(p.unit_price_cents) },
       { title: "Default purchase cost", num: true, render: (p) => money(p.unit_cost_cents) },
       { title: "Rx", render: (p) => p.requires_prescription ? "Yes" : "No (over the counter)" },
-      { title: "Reorder point", num: true, render: (p) => p.reorder_point },
+      { title: "Reorder point", num: true, render: (p) => p.reorder_point ?? "—" },
+      { title: "", render: (p) => editor(p) },
     ], products, "No products yet."));
 };
 
@@ -739,7 +824,7 @@ VIEWS.receive = async (el, refresh) => {
     try {
       const p = await POST("/api/inventory/scan/preview", { scan });
       put(preview, h("div", { class: "card" }, kv({
-        Product: `${p.product.name} ${p.product.strength} ${p.product.dosage_form}`, GTIN: h("span", { class: "mono" }, p.gtin),
+        Product: productTitle(p.product), GTIN: h("span", { class: "mono" }, p.gtin),
         Lot: p.lot_number || h("em", {}, "not in barcode – type it"), Expiry: p.expiry_date || h("em", {}, "not in barcode – enter it") })));
     } catch (err) { put(preview, h("div", { class: "flash error" }, err.message)); }
   }
@@ -769,7 +854,7 @@ VIEWS.receive = async (el, refresh) => {
     scanForm, preview,
     h("details", {}, h("summary", { class: "small" }, "Example scans for the demo products"),
       table([{ title: "Product", render: (p) => `${p.name} ${p.strength}` },
-        { title: "Scan text", render: (p) => h("span", { class: "mono" }, `(01)${p.gtin}(17)${yy}1231(10)NEW${p.gtin.slice(-4)}`) }], products)),
+        { title: "Scan text", render: (p) => h("span", { class: "mono" }, `(01)${p.gtin}(17)${yy}1231(10)NEW${p.gtin.slice(-4)}`) }], products.filter((p) => p.gtin))),
     h("h3", {}, "Enter Barcode manually"), manual);
 };
 
@@ -779,7 +864,7 @@ VIEWS.inventory = async (el) => {
   add(el, h("h2", {}, "Inventory"), table([
     { title: "Product", render: (r) => `${r.product.name} ${r.product.strength}` },
     { title: "In stock", num: true, render: (r) => r.below_reorder_point ? h("strong", {}, r.on_hand) : r.on_hand },
-    { title: "Reorder point", num: true, render: (r) => r.reorder_point },
+    { title: "Reorder point", num: true, render: (r) => r.reorder_point ?? "—" },
     { title: "Expired on shelf", num: true, render: (r) => r.expired_on_shelf || "" },
     { title: "Lots", render: (r) => r.lots.length ? disclosure(`View lots (${r.lots.length})`,
       r.lots.map((l) => h("div", { class: `small ${l.expired ? "muted" : ""}` },
@@ -889,6 +974,12 @@ VIEWS.reorder = async (el, refresh) => {
     const updateSelection = () => { create.disabled = ![...checks.values()].some((cb) => cb.checked); };
     put(list, 
       rows.length ? rows.map((r) => {
+        if (r.incomplete) {
+          return h("div", { class: "card" },
+            h("div", { class: "row" }, h("strong", {}, r.product), badge("Needs details", "MODERATE")),
+            h("p", { class: "small" }, r.explanation),
+            h("button", { onclick: () => requireProductDetails({ product_id: r.product_id, product_name: r.product, missing: r.missing }) }, "Fill in details"));
+        }
         const cb = h("input", { type: "checkbox", checked: r.triggered, disabled: !r.triggered });
         checks.set(r.product_id, cb);
         cb.addEventListener("change", updateSelection);

@@ -125,7 +125,7 @@ class Api:
                     status = result.pop("_status")
                 return status, serialize(result)
             except PharmacyError as exc:
-                return exc.status, {"error": exc.message, "type": type(exc).__name__}
+                return exc.status, {"error": exc.message, "type": type(exc).__name__, **getattr(exc, "extra", {})}
         if path_matched:
             return 405, {"error": "method not allowed"}
         return 404, {"error": "no such endpoint"}
@@ -254,7 +254,8 @@ class Api:
         r("POST", "/api/products", lambda q: a.inventory.add_product(
             q.user, q.b("name"), q.b("gtin"), q.b("ingredients"), q.b("strength"), q.b("dosage_form"),
             q.b("unit_price_cents"), q.b("unit_cost_cents"), q.b("requires_prescription", True),
-            q.b("reorder_point", 0), q.b("safety_stock", 0), q.b("lead_time_days", 7), q.b("max_daily_quantity")))
+            q.b("reorder_point"), q.b("safety_stock"), q.b("lead_time_days"), q.b("max_daily_quantity")))
+        r("PATCH", "/api/products/{id}", lambda q: a.inventory.update_product(q.user, q.params["id"], **q.body))
         r("PATCH", "/api/products/{id}/reorder", lambda q: a.inventory.update_reorder_settings(
             q.user, q.params["id"], q.b("reorder_point"), q.b("safety_stock"), q.b("lead_time_days")))
         r("GET", "/api/inventory", lambda q: a.inventory.stock_levels(q.user))

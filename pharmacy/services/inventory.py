@@ -6,7 +6,7 @@ from typing import Any, Optional
 
 from ..domain.enums import MovementReason, Permission
 from ..domain.models import InventoryLot, LotAllocation, Product, StockMovement, User
-from ..errors import ConflictError, NotFoundError, ValidationError
+from ..errors import ConflictError, IncompleteProductError, NotFoundError, PermissionDeniedError, ValidationError
 from . import barcode
 from .context import Service, new_id
 from .stock_queue import StockQueue
@@ -15,6 +15,24 @@ from .validation import optional_text, require_date, require_int, require_text
 P = Permission
 DEFAULT_NEAR_EXPIRY_DAYS = 90
 
+REQUIRED_PRODUCT_FIELDS = ("name", "ingredients", "strength", "unit_price_cents")
+OPTIONAL_PRODUCT_FIELDS = ("gtin", "dosage_form", "unit_cost_cents", "requires_prescription", "reorder_point",
+                           "safety_stock", "lead_time_days", "max_daily_quantity")
+PRODUCT_FIELD_LABELS = {
+    "name": "name", "ingredients": "active ingredients", "strength": "strength",
+    "unit_price_cents": "customer price", "gtin": "barcode (GTIN)", "dosage_form": "dosage form",
+    "unit_cost_cents": "default purchase cost", "requires_prescription": "prescription requirement",
+    "reorder_point": "reorder point", "safety_stock": "safety stock", "lead_time_days": "supplier lead time",
+    "max_daily_quantity": "max units per day",
+}
+# Details each workflow needs before it can use a product.
+NEEDED_FOR_PURCHASING = ("unit_cost_cents", "reorder_point", "safety_stock", "lead_time_days")
+NEEDED_FOR_PRESCRIBING = ("dosage_form",)
+
+
+def _blank(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
 
 class InventoryService(Service):
     # ---- products --------------------------------------------------------
@@ -22,44 +40,119 @@ class InventoryService(Service):
         self,
         actor: Optional[User],
         name: str,
-        gtin: str,
-        ingredients: list[str],
-        strength: str,
-        dosage_form: str,
-        unit_price_cents: int,
-        unit_cost_cents: int,
+        gtin: Optional[str] = None,
+        ingredients: Optional[list[str]] = None,
+        strength: Optional[str] = None,
+        dosage_form: Optional[str] = None,
+        unit_price_cents: Optional[int] = None,
+        unit_cost_cents: Optional[int] = None,
         requires_prescription: bool = True,
-        reorder_point: int = 0,
-        safety_stock: int = 0,
-        lead_time_days: int = 7,
+        reorder_point: Optional[int] = None,
+        safety_stock: Optional[int] = None,
+        lead_time_days: Optional[int] = None,
         max_daily_quantity: Optional[int] = None,
     ) -> Product:
-        """``actor=None`` is only for bootstrap seeding."""
+        """Add a medicine. Only name, active ingredients, strength and
+        customer price are required; other details may stay empty.
+        ``actor=None`` is only for bootstrap seeding."""
         if actor is not None:
             self.access.require(actor, P.PRODUCT_MANAGE)
-        normalized = barcode.normalize_gtin(gtin)
-        if self.repos.products.by_gtin(normalized):
-            raise ConflictError(f"a product with GTIN {normalized} already exists")
-        if not isinstance(ingredients, list) or not ingredients:
-            raise ValidationError("at least one active ingredient is required")
-        product = Product(
-            id=new_id("PRD"),
-            name=require_text(name, "name", 100),
-            gtin=normalized,
-            ingredients=[require_text(i, "ingredient", 60).lower() for i in ingredients],
-            strength=require_text(strength, "strength", 40),
-            dosage_form=require_text(dosage_form, "dosage form", 40),
-            unit_price_cents=require_int(unit_price_cents, "unit price", 0),
-            unit_cost_cents=require_int(unit_cost_cents, "unit cost", 0),
-            requires_prescription=bool(requires_prescription),
-            reorder_point=require_int(reorder_point, "reorder point", 0),
-            safety_stock=require_int(safety_stock, "safety stock", 0),
-            lead_time_days=require_int(lead_time_days, "lead time", 0, 365),
-            max_daily_quantity=(require_int(max_daily_quantity, "max daily quantity", 1)
-                                if max_daily_quantity is not None else None),
-        )
+        raw = {
+            "name": name, "gtin": gtin, "ingredients": ingredients, "strength": strength,
+            "dosage_form": dosage_form, "unit_price_cents": unit_price_cents, "unit_cost_cents": unit_cost_cents,
+            "requires_prescription": requires_prescription, "reorder_point": reorder_point,
+            "safety_stock": safety_stock, "lead_time_days": lead_time_days, "max_daily_quantity": max_daily_quantity,
+        }
+        for key in REQUIRED_PRODUCT_FIELDS:
+            if _blank(raw[key]) or raw[key] == []:
+                raise ValidationError(f"{PRODUCT_FIELD_LABELS[key]} is required")
+        fields = self._clean_product_fields({k: v for k, v in raw.items() if not _blank(v)})
+        product = Product(id=new_id("PRD"), **fields)
         self.repos.products.add(product)
-        self.audit.record(actor, "PRODUCT_CREATED", "Product", product.id, {"name": product.name, "gtin": normalized})
+        self.audit.record(actor, "PRODUCT_CREATED", "Product", product.id,
+                          {"name": product.name, "gtin": product.gtin,
+                           "missing": self.missing_fields(product, OPTIONAL_PRODUCT_FIELDS)})
+        return product
+
+    def update_product(self, actor: User, product_id: str, **changes: Any) -> Product:
+        """Edit product details. Product managers may change any field.
+        Other staff may only fill in details that are still empty, so a
+        workflow that needs them is not blocked."""
+        self.access.require_staff(actor)
+        product = self.repos.products.get(product_id)
+        unknown = set(changes) - set(REQUIRED_PRODUCT_FIELDS) - set(OPTIONAL_PRODUCT_FIELDS)
+        if unknown:
+            raise ValidationError(f"cannot update: {', '.join(sorted(unknown))}")
+        manager = self.access.has(actor, P.PRODUCT_MANAGE)
+        if not manager:
+            changes = {k: v for k, v in changes.items() if not _blank(v)}
+            locked = [k for k in changes if getattr(product, k) is not None]
+            if locked:
+                raise PermissionDeniedError(
+                    "you can only fill in missing details; ask a manager to change "
+                    + ", ".join(PRODUCT_FIELD_LABELS[k] for k in locked))
+        for key in REQUIRED_PRODUCT_FIELDS:
+            if key in changes and (_blank(changes[key]) or changes[key] == []):
+                raise ValidationError(f"{PRODUCT_FIELD_LABELS[key]} is required")
+        cleaned = self._clean_product_fields(changes, product.id)
+        before = {k: getattr(product, k) for k in cleaned}
+        for key, value in cleaned.items():
+            setattr(product, key, value)
+        self.repos.products.update(product)
+        self.audit.record(actor, "PRODUCT_UPDATED", "Product", product.id, {
+            "changed": {k: [before[k], v] for k, v in cleaned.items() if before[k] != v}})
+        return product
+
+    def _clean_product_fields(self, data: dict[str, Any], product_id: Optional[str] = None) -> dict[str, Any]:
+        """Validate the given product fields; blanks become ``None``."""
+        out: dict[str, Any] = {}
+        for key, value in data.items():
+            if _blank(value) and key not in REQUIRED_PRODUCT_FIELDS:
+                out[key] = None
+                continue
+            if key == "name":
+                out[key] = require_text(value, "name", 100)
+            elif key == "strength":
+                out[key] = require_text(value, "strength", 40)
+            elif key == "dosage_form":
+                out[key] = require_text(value, "dosage form", 40)
+            elif key == "ingredients":
+                if isinstance(value, str):
+                    value = [v for v in value.split(",") if v.strip()]
+                if not isinstance(value, list) or not value:
+                    raise ValidationError("at least one active ingredient is required")
+                out[key] = [require_text(i, "ingredient", 60).lower() for i in value]
+            elif key == "gtin":
+                normalized = barcode.normalize_gtin(str(value))
+                existing = self.repos.products.by_gtin(normalized)
+                if existing and existing.id != product_id:
+                    raise ConflictError(f"a product with GTIN {normalized} already exists")
+                out[key] = normalized
+            elif key == "unit_price_cents":
+                out[key] = require_int(value, "unit price", 0)
+            elif key == "unit_cost_cents":
+                out[key] = require_int(value, "unit cost", 0)
+            elif key == "requires_prescription":
+                out[key] = bool(value)
+            elif key in ("reorder_point", "safety_stock"):
+                out[key] = require_int(value, PRODUCT_FIELD_LABELS[key], 0)
+            elif key == "lead_time_days":
+                out[key] = require_int(value, "lead time", 0, 365)
+            elif key == "max_daily_quantity":
+                out[key] = require_int(value, "max daily quantity", 1)
+        return out
+
+    # ---- completeness ------------------------------------------------------
+    @staticmethod
+    def missing_fields(product: Product, needed: tuple[str, ...]) -> list[str]:
+        return [f for f in needed if getattr(product, f) is None]
+
+    def require_complete(self, product_id: str, needed: tuple[str, ...]) -> Product:
+        """Raise ``IncompleteProductError`` if any ``needed`` detail is empty."""
+        product = self.repos.products.get(product_id)
+        missing = self.missing_fields(product, needed)
+        if missing:
+            raise IncompleteProductError(product, missing, PRODUCT_FIELD_LABELS)
         return product
 
     def update_reorder_settings(
@@ -259,7 +352,7 @@ class InventoryService(Service):
             "on_hand": sellable,
             "expired_on_shelf": sum(l.quantity_on_hand for l in excluded),
             "reorder_point": product.reorder_point,
-            "below_reorder_point": sellable <= product.reorder_point,
+            "below_reorder_point": product.reorder_point is not None and sellable <= product.reorder_point,
             "lots": lots,
         }
 
@@ -306,7 +399,7 @@ class InventoryService(Service):
                     "product": product.name, "on_hand": 0, "reorder_point": product.reorder_point,
                     "message": f"{product.name} is out of stock",
                 })
-            elif on_hand <= product.reorder_point:
+            elif product.reorder_point is not None and on_hand <= product.reorder_point:
                 alerts.append({
                     "type": "LOW_STOCK", "severity": "MODERATE", "product_id": product.id,
                     "product": product.name, "on_hand": on_hand, "reorder_point": product.reorder_point,
