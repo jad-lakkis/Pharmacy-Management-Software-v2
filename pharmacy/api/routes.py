@@ -6,6 +6,7 @@ and never touches sockets, so it can be exercised directly in tests.
 """
 
 import dataclasses
+import logging
 import re
 import secrets
 import threading
@@ -13,18 +14,27 @@ from datetime import date, datetime, timedelta
 from typing import Any, Callable, Optional
 from urllib.parse import unquote
 
+from ..agent import agent_status, describe_error, run_agent
+from ..agent import config as agent_config
 from ..domain.enums import Permission, Role
 from ..domain.models import Prescription, User
-from ..errors import AuthenticationError, NotFoundError, PharmacyError, ValidationError
+from ..errors import AuthenticationError, ConflictError, NotFoundError, PharmacyError, ValidationError
 from ..repositories import codec
 from ..services import PharmacyApp
 from ..services.access import DASHBOARD_TASKS, ROLE_DEFAULTS, public_user
 from ..services.refills import BRANCHES
 
+log = logging.getLogger("pharmacy.api")
+
 P = Permission
 SESSION_TTL = timedelta(hours=8)
 MAX_FAILED_LOGINS = 5
 LOCKOUT = timedelta(minutes=15)
+
+# Assistant limits: they protect the OpenAI bill and the model's context window.
+AGENT_MAX_MESSAGE_CHARS = 2000
+AGENT_MAX_PER_HOUR = 40       # messages per user per hour
+AGENT_HISTORY_KEPT = 60       # chat lines kept per login for the screen
 
 Handler = Callable[["Request"], Any]
 
@@ -81,21 +91,36 @@ def serialize(value: Any) -> Any:
 
 
 class Api:
-    def __init__(self, app: PharmacyApp, demo_accounts: Optional[list[dict[str, str]]] = None):
+    def __init__(self, app: PharmacyApp, demo_accounts: Optional[list[dict[str, str]]] = None,
+                 agent_client: Any = None):
         """``demo_accounts`` is only passed when the server seeded demo data,
-        so the login screen can offer one-click demo sign-in."""
+        so the login screen can offer one-click demo sign-in.
+
+        ``agent_client`` replaces the OpenAI client of the assistant (tests pass a fake)."""
         self.app = app
         self._demo_accounts = list(demo_accounts or [])
         self._sessions: dict[str, tuple[str, datetime]] = {}
         self._failed: dict[str, list[datetime]] = {}
         self._lock = threading.Lock()
-        self._routes: list[tuple[str, re.Pattern, Handler, bool]] = []
+        # Assistant conversations live here, on the server, one per login token.
+        # The browser never holds an OpenAI response id, so nobody can continue
+        # (and read) another user's conversation by sending its id.
+        self._agent_client = agent_client
+        self._threads: dict[str, dict[str, Any]] = {}
+        self._agent_calls: dict[str, list[datetime]] = {}
+        self.agent_max_per_hour = AGENT_MAX_PER_HOUR
+        self._routes: list[tuple[str, re.Pattern, Handler, bool, bool]] = []
         self._register()
 
     # ---- routing ---------------------------------------------------------
-    def route(self, method: str, pattern: str, handler: Handler, auth: bool = True) -> None:
+    def route(self, method: str, pattern: str, handler: Handler, auth: bool = True,
+              transactional: bool = True) -> None:
+        """``transactional=False`` is for handlers that wait on something slow
+        (the assistant waits on OpenAI). The database lock is not held while they
+        wait, so one chat cannot freeze every other user; the handler opens its
+        own short transactions for the work it does."""
         regex = re.compile("^" + re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", pattern) + "$")
-        self._routes.append((method, regex, handler, auth))
+        self._routes.append((method, regex, handler, auth, transactional))
 
     def handle(self, method: str, path: str, query: Optional[dict[str, str]] = None,
                body: Optional[dict[str, Any]] = None, token: Optional[str] = None) -> tuple[int, Any]:
@@ -103,7 +128,7 @@ class Api:
         if not isinstance(body, dict):
             return 400, {"error": "request body must be a JSON object"}
         path_matched = False
-        for route_method, regex, handler, auth in self._routes:
+        for route_method, regex, handler, auth, transactional in self._routes:
             match = regex.match(path)
             if not match:
                 continue
@@ -111,9 +136,14 @@ class Api:
             if route_method != method:
                 continue
             try:
-                with self.app.transaction():
-                    user = self._session_user(token) if auth else None
-                    params = {k: unquote(v) for k, v in match.groupdict().items()}
+                params = {k: unquote(v) for k, v in match.groupdict().items()}
+                if transactional:
+                    with self.app.transaction():
+                        user = self._session_user(token) if auth else None
+                        result = handler(Request(user, params, query, body, token))
+                else:
+                    with self.app.transaction():
+                        user = self._session_user(token) if auth else None
                     result = handler(Request(user, params, query, body, token))
                 status = 200
                 if isinstance(result, dict) and "_status" in result:
@@ -134,6 +164,7 @@ class Api:
             entry = self._sessions.get(token)
             if entry is None or entry[1] < self.app.clock.now():
                 self._sessions.pop(token, None)
+                self._threads.pop(token, None)
                 raise AuthenticationError("your session has expired; please sign in again")
             user_id = entry[0]
         user = self.app.repos.users.find(user_id)
@@ -164,6 +195,7 @@ class Api:
     def _logout(self, req: Request) -> dict[str, Any]:
         with self._lock:
             self._sessions.pop(req.token or "", None)
+            self._threads.pop(req.token or "", None)  # the assistant conversation ends with the login
         return {"ok": True}
 
     def _me(self, user: User) -> dict[str, Any]:
@@ -203,6 +235,12 @@ class Api:
         r("GET", "/api/branches", lambda q: list(BRANCHES), auth=False)
         r("GET", "/api/demo-accounts", lambda q: self._demo_accounts, auth=False)
         r("GET", "/api/policy", lambda q: a.notifications.policy(), auth=False)
+
+        # AI assistant: acts as the signed-in user (see pharmacy/agent)
+        r("GET", "/api/agent/status", self._agent_status)
+        r("GET", "/api/agent/history", self._agent_history)
+        r("POST", "/api/agent/chat", self._agent_chat, transactional=False)
+        r("POST", "/api/agent/reset", self._agent_reset)
 
         # Access control (US1.1, US1.2)
         r("GET", "/api/users", lambda q: a.access.list_users(q.user))
@@ -335,6 +373,65 @@ class Api:
             q.user, actor_id=q.q("actor_id"), action=q.q("action"), entity_type=q.q("entity_type"),
             entity_id=q.q("entity_id"), limit=q.qint("limit", 200)))
         r("GET", "/api/audit/verify", lambda q: a.audit.verify_chain(q.user))
+
+    # ---- assistant -------------------------------------------------------
+    def _agent_status(self, req: Request) -> dict[str, Any]:
+        available, reason = agent_status(self._agent_client)
+        return {"available": available, "reason": reason,
+                "model": agent_config.model_name() if available else None,
+                "messages_per_hour": self.agent_max_per_hour}
+
+    def _agent_history(self, req: Request) -> dict[str, Any]:
+        with self._lock:
+            thread = self._threads.get(req.token or "")
+            return {"messages": list(thread["messages"]) if thread else []}
+
+    def _agent_reset(self, req: Request) -> dict[str, Any]:
+        with self._lock:
+            self._threads.pop(req.token or "", None)
+        return {"ok": True}
+
+    def _agent_chat(self, req: Request) -> dict[str, Any]:
+        """One chat turn. Runs without the request-wide transaction (``transactional=False``):
+        each tool call the assistant makes opens its own short one."""
+        message = req.b("message")
+        if not isinstance(message, str) or not message.strip():
+            raise ValidationError("type a message first")
+        message = message.strip()
+        if len(message) > AGENT_MAX_MESSAGE_CHARS:
+            raise ValidationError(f"keep the message under {AGENT_MAX_MESSAGE_CHARS} characters")
+        available, reason = agent_status(self._agent_client)
+        if not available:
+            return {"_status": 503, "error": reason}
+        user, token = req.user, req.token or ""
+        now = self.app.clock.now()
+        with self._lock:
+            recent = [t for t in self._agent_calls.get(user.id, []) if now - t < timedelta(hours=1)]
+            if len(recent) >= self.agent_max_per_hour:
+                self._agent_calls[user.id] = recent
+                return {"_status": 429, "error": "You have reached the hourly limit of assistant messages. Please try again later."}
+            thread = self._threads.setdefault(token, {"previous": None, "messages": [], "busy": False})
+            if thread["busy"]:
+                raise ConflictError("the assistant is still answering your previous message")
+            thread["busy"] = True
+            self._agent_calls[user.id] = recent + [now]
+            previous = thread["previous"]
+        try:
+            reply = run_agent(self.app, user, message, previous, client=self._agent_client)
+        except Exception as exc:  # network, key, quota...: say what kind of problem, never the raw text
+            log.exception("assistant request failed for %s", user.username)
+            return {"_status": 502, "error": describe_error(exc)}
+        finally:
+            with self._lock:
+                thread["busy"] = False
+        with self._lock:
+            thread["previous"] = reply.response_id
+            thread["messages"] += [
+                {"role": "user", "text": message},
+                {"role": "assistant", "text": reply.answer, "tools": [t["name"] for t in reply.tools_used]},
+            ]
+            del thread["messages"][:-AGENT_HISTORY_KEPT]
+        return {"answer": reply.answer, "tools_used": reply.tools_used}
 
     def _change_permission(self, req: Request):
         action = str(req.b("action", "")).lower()

@@ -186,24 +186,29 @@ const TASK_LABELS = {
   receipts: ["Receipts", "Find and view receipts"],
   notifications: ["Notifications", "Choose how the pharmacy contacts you"],
   consent: ["Communication consent", "Review the policy and manage consent"],
+  assistant: ["Assistant", "Ask questions in your own words"],
 };
+
+// Every signed-in user gets the assistant; what it can do depends on their permissions on the server.
+const ASSISTANT_TASK = { key: "assistant", label: "Assistant", description: "Ask questions in your own words" };
 
 function renderShell() {
   const me = state.me;
-  const tasks = me.dashboard;
-  if (!tasks.find((t) => t.key === state.task)) state.task = tasks.length ? tasks[0].key : null;
+  const tasks = [...me.dashboard, ASSISTANT_TASK];
+  if (!tasks.find((t) => t.key === state.task)) state.task = tasks[0].key;
   const main = h("section", { class: "main" });
   const home = h("nav", { class: "home" },
     h("h1", {}, `Welcome, ${me.user.display_name}`),
-    tasks.length ? tasks.map((t) => {
+    me.dashboard.length ? null : h("p", { class: "muted" }, "No tasks are assigned to your account."),
+    tasks.map((t) => {
       const [title, description] = TASK_LABELS[t.key] || [t.label, t.description];
       return h("button", {
         class: `tile ${t.key === state.task ? "active" : ""}`,
         "aria-current": t.key === state.task ? "page" : null,
         onclick: () => { state.task = t.key; store.set("task", t.key); renderShell(); },
       }, title, h("small", {}, description));
-    }) : h("p", { class: "muted" }, "No tasks are assigned to your account."));
-  put(root(), 
+    }));
+  put(root(),
     h("header", { class: "topbar" },
       h("strong", {}, "Pharmacy Management"), h("span", { class: "spacer" }),
       h("span", { class: "muted small" }, `${me.user.username} · ${label(me.user.role)}`),
@@ -1048,6 +1053,99 @@ VIEWS.consent = async (el, refresh) => {
     h("h3", {}, "History"),
     table([{ title: "When", render: (e) => dt(e.at) }, { title: "Action", render: (e) => label(e.action) }, { title: "Channel", render: (e) => e.channel ? label(e.channel) : "" },
       { title: "Policy", render: (e) => e.policy_version || "" }], [...p.history].reverse(), "No consent history yet."));
+};
+
+// ------------------------------------------------- assistant (AI chat, works as the signed-in user)
+// Starter questions, shown only to people whose permissions make them useful.
+const ASSISTANT_STARTERS = [
+  ["inventory.view", "What is running low on stock?"],
+  ["inventory.alerts", "Are there any stock alerts or lots about to expire?"],
+  ["rx.verify", "What is waiting for verification, and what is blocking it?"],
+  ["refills.review", "Are there refill requests to review?"],
+  ["sales.record", "Which orders are waiting for payment?"],
+  ["purchasing.view", "What should we reorder?"],
+  ["reports.view", "How are sales this month?"],
+  ["refills.request", "Which of my prescriptions can I refill?"],
+  ["refills.request", "Where is my order?"],
+];
+
+// **bold** only; everything else stays plain text. Built from DOM nodes, never innerHTML,
+// because the text comes from a model that has read patient-entered notes.
+function chatInline(text) {
+  return text.split(/(\*\*[^*]+\*\*)/g).filter(Boolean).map((part) =>
+    part.length > 4 && part.startsWith("**") && part.endsWith("**") ? h("strong", {}, part.slice(2, -2)) : part);
+}
+// Paragraphs, and "- " lines as a bulleted list.
+function chatText(text) {
+  const out = h("div", { class: "chat-text" });
+  let list = null;
+  for (const raw of String(text).split("\n")) {
+    const bullet = /^\s*[-•]\s+(.*)$/.exec(raw);
+    if (bullet) {
+      if (!list) { list = h("ul", {}); out.appendChild(list); }
+      list.appendChild(h("li", {}, chatInline(bullet[1])));
+    } else {
+      list = null;
+      if (raw.trim()) out.appendChild(h("p", {}, chatInline(raw.trim())));
+    }
+  }
+  return out;
+}
+function chatBubble(kind, text, tools) {
+  return h("div", { class: `bubble ${kind}` },
+    kind === "assistant" ? chatText(text) : h("p", {}, text),
+    tools && tools.length ? h("div", { class: "used" }, `Looked at: ${[...new Set(tools)].map(label).join(", ")}`) : null);
+}
+
+VIEWS.assistant = async (el, refresh) => {
+  const [status, history] = await Promise.all([GET("/api/agent/status"), GET("/api/agent/history")]);
+  const head = h("div", { class: "chat-head" }, h("h2", {}, "Assistant"));
+  if (!status.available) {
+    add(el, head, h("div", { class: "flash error" }, status.reason));
+    return;
+  }
+  const log = h("div", { class: "chat-log", role: "log", "aria-live": "polite", "aria-label": "Conversation" });
+  const box = h("textarea", { name: "message", rows: "2", maxlength: "2000", "aria-label": "Message to the assistant",
+    placeholder: "Ask in your own words…" });
+  const sendButton = h("button", { class: "primary", type: "submit" }, "Send");
+  const form = h("form", { class: "chat-form" }, box, sendButton);
+  const starters = ASSISTANT_STARTERS.filter(([perm]) => has(perm)).slice(0, 4);
+  const chips = h("div", { class: "chips" }, starters.map(([, text]) =>
+    h("button", { type: "button", onclick: () => send(text) }, text)));
+  const toBottom = () => { log.scrollTop = log.scrollHeight; };
+  let busy = false;
+
+  async function send(text) {
+    text = String(text || "").trim();
+    if (!text || busy) return;
+    busy = true;
+    box.value = ""; box.disabled = true; sendButton.disabled = true; chips.remove();
+    add(log, chatBubble("user", text));
+    const waiting = h("div", { class: "bubble assistant pending" }, h("p", {}, "Thinking…"));
+    add(log, waiting); toBottom();
+    try {
+      const reply = await POST("/api/agent/chat", { message: text });
+      waiting.replaceWith(chatBubble("assistant", reply.answer, reply.tools_used.map((t) => t.name)));
+    } catch (err) {
+      waiting.replaceWith(chatBubble("error", err.message));
+    } finally {
+      busy = false; box.disabled = false; sendButton.disabled = false; toBottom(); box.focus();
+    }
+  }
+  form.addEventListener("submit", (e) => { e.preventDefault(); send(box.value); });
+  box.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(box.value); }
+  });
+
+  for (const m of history.messages) add(log, chatBubble(m.role, m.text, m.tools));
+  add(head, h("span", { class: "spacer" }),
+    h("button", { type: "button", onclick: () => quiet(POST("/api/agent/reset").then(refresh)) }, "New chat"));
+  add(el, head,
+    h("p", { class: "small muted" },
+      `It works as ${state.me.user.display_name} (${label(state.me.user.role)}): it can only see and do what your account can, and it asks before it changes anything. `
+      + "It never verifies, dispenses, approves or takes payments: you do that on the screens."),
+    log, history.messages.length || !starters.length ? null : chips, form);
+  toBottom();
 };
 
 boot();

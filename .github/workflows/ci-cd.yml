@@ -1,0 +1,141 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  # GHCR needs a lowercase name. It is written out in full so the Windows and
+  # macOS deploy steps can use it too (no bash-only ${VAR,,} there).
+  IMAGE: ghcr.io/jad-lakkis/pharmacy-management-software-v2:latest
+
+jobs:
+  # CI: run the tests and check that the app starts. If this fails nothing is built or deployed.
+  test:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        # The app supports 3.11 and newer (see SPRINT2.md); test the oldest and a recent one.
+        python-version: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # The assistant tests never call OpenAI (a fake client plays the model), so no key is needed here.
+      - name: Run tests
+        run: python -m unittest discover -v
+
+      - name: Start the app and check that it answers
+        run: |
+          python -m pharmacy --memory --port 8000 &
+          for i in $(seq 1 20); do
+            curl -fs http://127.0.0.1:8000/api/demo-accounts > /dev/null && break
+            sleep 1
+          done
+          curl -fs http://127.0.0.1:8000/api/demo-accounts
+
+  # CI: build the Docker image and publish it to GitHub Container Registry.
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Docker image
+        run: >
+          docker build
+          --label org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          -t "${{ env.IMAGE }}" .
+
+      - name: Push Docker image
+        run: docker push "${{ env.IMAGE }}"
+
+  # CD: the lab machine runs a self-hosted runner with the label "pharmacy-deploy".
+  # It pulls the new image and replaces the running container. The app is published on
+  # http://localhost:8001 (port 8000 is left free for the ai-agent container on the same machine).
+  deploy:
+    needs: build
+    runs-on: [self-hosted, pharmacy-deploy]
+    permissions:
+      contents: read
+      packages: read
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+    steps:
+      - name: Require the OPENAI_API_KEY secret
+        if: env.OPENAI_API_KEY == ''
+        run: |
+          echo "::error::Add a repository secret named OPENAI_API_KEY (Settings > Secrets and variables > Actions)."
+          exit 1
+
+      - name: Check Docker
+        run: docker info
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The image is built on an amd64 runner, so ask for amd64 on every OS
+      # (this also makes it work on Apple Silicon Macs).
+      - name: Pull the new image
+        run: docker pull --platform linux/amd64 ${{ env.IMAGE }}
+
+      # The key is passed with "-e OPENAI_API_KEY" (no value) so Docker reads it
+      # from the step's environment and it never appears on the command line.
+      # The named volume "pharmacy-data" keeps the database when the container is replaced.
+      - name: Replace the container (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        run: |
+          $existing = docker ps -aq --filter 'name=^/pharmacy$'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ($existing) {
+            docker rm -f pharmacy
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          docker run -d --platform linux/amd64 --name pharmacy -p 127.0.0.1:8001:8000 -v pharmacy-data:/app/data -e OPENAI_API_KEY ${{ env.IMAGE }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Start-Sleep -Seconds 5
+          if (-not (docker ps -q --filter 'name=^/pharmacy$' --filter status=running)) {
+            docker logs pharmacy
+            exit 1
+          }
+
+      - name: Replace the container (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          docker rm -f pharmacy 2>/dev/null || true
+          docker run -d --platform linux/amd64 --name pharmacy -p 127.0.0.1:8001:8000 -v pharmacy-data:/app/data -e OPENAI_API_KEY "${{ env.IMAGE }}"
+
+          sleep 5
+          if [ -z "$(docker ps -q --filter 'name=^/pharmacy$' --filter status=running)" ]; then
+            docker logs pharmacy
+            exit 1
+          fi

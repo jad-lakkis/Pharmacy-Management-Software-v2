@@ -6,7 +6,8 @@ prototype*. See [SPRINT.md](SPRINT.md) for the ranked backlog, the acceptance
 criteria the code enforces, and deviations from the prototype.
 
 - **Pure Python standard library** (developed and checked on Python 3.14; needs 3.10+). No packages to install: `sqlite3`
-  for storage, `http.server` for the API, and a static HTML/JS front end.
+  for storage, `http.server` for the API, and a static HTML/JS front end. The one exception is the optional
+  [AI assistant](#ai-assistant), which needs the `openai` package; without it the app runs exactly as before.
 - **Repository pattern.** Services never touch storage directly. The same
   repositories run over an in-memory store (tests) or SQLite (the app).
 - **Server-side authorisation.** Every service method takes the acting user
@@ -61,14 +62,129 @@ pharmacy/
                  __init__.py              PharmacyApp: wires everything together
   api/           routes.py                transport-independent JSON API (Api.handle)
                  server.py                http.server adapter + static files
+  agent/         agent.py                 AI assistant loop (OpenAI), one conversation per login
+                 tools.py                 the assistant's tools, each tagged with who may use it
+                 config.py                model name, .env reader
+                 __main__.py              terminal chat: python -m pharmacy.agent
   web/           index.html, app.js, styles.css
   seed.py        demo data, created through the real services
+tests/           test_agent.py            tests for the assistant (no API key needed)
 ```
+
+## AI assistant
+
+Every signed-in user has an **Assistant** tile: a chat that answers questions and
+does a few simple tasks in plain words ("what is running low?", "what is blocking
+the amoxicillin prescription?", "request a refill of my lisinopril"). It is built
+like the [ai-agent](https://github.com/jad-lakkis/ai-agent) project: an OpenAI
+model calls Python **tools** (`pharmacy/agent/tools.py`) in a loop
+(`pharmacy/agent/agent.py`) until it can answer.
+
+### Set it up
+
+```bash
+pip install -r requirements.txt     # installs the openai package
+cp .env.example .env                # Windows: copy .env.example .env
+# open .env and put your OpenAI key after OPENAI_API_KEY=
+python3 -m pharmacy
+```
+
+The key is read from `.env` (ignored by git, never committed) or from the
+`OPENAI_API_KEY` environment variable. `OPENAI_MODEL` changes the model (default
+`gpt-5.5`). Without the package or the key the app runs exactly as before, and
+the Assistant screen says what is missing. The startup log shows whether it is ready.
+
+### What it can do depends on who is signed in
+
+The assistant works **as the signed-in user**. Its tools call the same service
+methods as the screens, with that user as the actor, so it can never see or do
+more than the person using it, and everything it does is in the audit log under
+their name.
+
+| Signed in as | The assistant can |
+|---|---|
+| Pharmacist | stock and products; prescriptions with their clinical alerts and what blocks verification; the verification and refill-review queues; patient search; allergies and medication history (each view is audited) |
+| Technician | stock and products; patient search; prescriptions |
+| Cashier | dispensed orders waiting for payment; receipts; prescription status; product prices |
+| Manager, Owner | stock and stock alerts; reorder suggestions; purchase orders; suppliers; sales and operations reports; draft purchase orders |
+| Patient | their own refillable prescriptions, refill requests and order tracking; request and cancel their own refills |
+
+Individual permission changes apply at once (revoke a permission and that tool
+disappears). Ask the assistant "what can I do?" to see the list for your account.
+
+### How it is kept safe
+
+- **Same permissions as the user.** The model is only offered the tools that user
+  may use, and each tool call is checked again by the service layer. A cashier's
+  assistant cannot read allergies, a patient's cannot see another patient's data.
+- **Three write tools, all low-risk:** draft a purchase order (it always starts
+  as "Pending approval" and a manager or owner still decides), and request or
+  cancel a patient's own refill. The assistant must ask first and wait for a
+  "yes". Each write is audited as `ASSISTANT_ACTION`.
+- **It never verifies or dispenses prescriptions, resolves clinical alerts,
+  approves orders, takes payments, receives stock or changes users.** People do
+  that on the screens. It gives no medical advice; it reports alerts exactly as
+  stored.
+- **Conversations stay on the server**, one per login, and end when the user signs
+  out. The browser never holds the conversation id, so nobody can continue
+  someone else's chat. Messages are limited to 2,000 characters and 40 per user
+  per hour.
+- **No database lock while the model thinks.** The chat route skips the
+  request-wide transaction; each tool call opens its own short one.
+- **Money and maths.** Prices come back from tools as ready-made text such as
+  `$12.00`; the model is told never to calculate.
+
+What the assistant reads (patient names, allergies, prescriptions) is sent to
+OpenAI, which keeps stored conversations for a limited time. That is fine for the
+demo data; review it before using real patient records.
+
+### Try it without the browser
+
+```bash
+python3 -m pharmacy.agent --user leila     # or maya, cashier, manager ...
+```
+
+It uses a throwaway copy of the demo data and prints every tool the assistant calls.
+
+### Tests
+
+```bash
+python3 -m unittest discover -v
+```
+
+No API key is needed: a fake client plays the model, like the tool tests in the
+ai-agent repo. They cover who gets which tools, every tool on the demo data, the
+write tools and their audit entries, the loop, and the HTTP API (separate
+conversations, limits, no lock held while waiting).
+
+### Docker and CI/CD
+
+```bash
+docker build -t pharmacy .
+docker run -d --name pharmacy -p 127.0.0.1:8001:8000 -v pharmacy-data:/app/data -e OPENAI_API_KEY=your-key-here pharmacy
+```
+
+Open http://localhost:8001. The volume keeps the database when the container is
+replaced; the first start loads the demo data.
+
+`.github/workflows/ci-cd.yml` has the same three jobs as the ai-agent repo, each
+starting only if the one before passed:
+
+| Job | Runs on | What it does |
+|---|---|---|
+| `test` | GitHub-hosted Ubuntu | Python 3.11 and 3.13: runs `python -m unittest discover` and starts the app to check that it answers |
+| `build` | GitHub-hosted Ubuntu | Builds the image and pushes it to `ghcr.io/jad-lakkis/pharmacy-management-software-v2:latest` |
+| `deploy` | Self-hosted runner (label `pharmacy-deploy`) | Pulls the image and replaces the `pharmacy` container on port 8001 |
+
+One-time setup for `deploy`: add a repository secret named `OPENAI_API_KEY`
+(Settings > Secrets and variables > Actions), and register a self-hosted runner
+with the extra label `pharmacy-deploy`. Without the runner the `deploy` job waits
+for one. Port 8001 (not 8000) leaves 8000 free for the ai-agent container on the same machine.
 
 ## Testing notes
 
-There is no test suite in this sprint; it is being written separately. The
-code is set up for it:
+The test suite in `tests/` covers the AI assistant; tests for the rest of the app
+are being written separately. The code is set up for them:
 
 ```python
 from datetime import datetime, timezone
@@ -118,6 +234,7 @@ Every endpoint except login, policy, branches and demo-accounts needs
 | Refill review | `GET /api/refills/queue`, `POST /api/refills/{id}/start-review\|approve\|reject` |
 | Sales | `GET /api/sales/payable`, `POST /api/sales/prescription\|otc`, `GET /api/sales`, `GET /api/receipts/{number}` |
 | Reports | `GET /api/reports/sales\|operations\|alert-overrides`, `GET /api/audit`, `GET /api/audit/verify` |
+| Assistant | `GET /api/agent/status\|history`, `POST /api/agent/chat\|reset` |
 
 ## Known limits
 

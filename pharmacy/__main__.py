@@ -4,6 +4,8 @@ import argparse
 import logging
 from pathlib import Path
 
+from .agent import agent_status, load_env
+from .agent.config import model_name
 from .api import Api, serve
 from .repositories import Repositories
 from .seed import DEMO_ACCOUNTS, seed
@@ -21,6 +23,9 @@ def main(argv=None) -> None:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    load_env()  # OPENAI_API_KEY (and optionally OPENAI_MODEL) from the .env file, if there is one
+    ready, reason = agent_status()
+    logging.info("AI assistant: %s", f"ready (model {model_name()})" if ready else reason)
     if args.memory:
         repos = Repositories.in_memory()
     else:
