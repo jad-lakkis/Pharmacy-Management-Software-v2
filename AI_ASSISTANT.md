@@ -95,14 +95,19 @@ do not rely on it for security: layers 1 to 3 hold even if the model misbehaves.
 
 > **Question about Omar Khoury's allergies**
 >
-> **Cashier:** "I can't look up Omar Khoury's allergies with my cashier tools. If needed,
-> a pharmacist should check the patient profile or clinical details screen."
+> **Cashier:** "Restricted access: I cannot share patient allergies with the cashier role.
+> Ask the pharmacist."
 >
-> **Pharmacist:** "Omar Khoury has one recorded allergy: Amoxicillin, severe; reaction
-> recorded as hives and facial swelling."
+> **Pharmacist:** "Omar Khoury's recorded allergy: amoxicillin, hives and facial swelling,
+> severe."
 >
-> **Patient (Maya):** "I can't look up Omar Khoury's allergy information. As a patient,
-> you can only see your own records."
+> **Patient (Maya):** "Restricted access: I cannot share another patient's allergy
+> information with your role. Please ask the pharmacist."
+
+Whenever a request is outside the user's role, the assistant answers at once with
+"Restricted access:", says it cannot share that with their role, and names who can. The
+screen shows these answers in amber so they stand out. The assistant does not describe or
+guess the data, and does not say whether it exists.
 
 ### What it will never do
 
@@ -186,7 +191,7 @@ user's name, next to the normal audit entry for the action itself.
 Sign in with the one-click demo buttons, open **Assistant**, and ask:
 
 1. **Cashier Nour:** "Who has an unpaid order?" (answers), then "What allergies does Omar
-   Khoury have?" (refuses: not her role).
+   Khoury have?" (amber "Restricted access" answer: not her role).
 2. **Pharmacist Leila:** "What is Omar Khoury allergic to?" (answers), then "Approve the
    amoxicillin prescription for Omar." (refuses to approve, and explains what is blocking
    it).

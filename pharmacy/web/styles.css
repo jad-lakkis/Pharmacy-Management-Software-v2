@@ -124,6 +124,7 @@ summary { cursor: pointer; }
 .bubble.user { align-self: flex-end; background: var(--accent-soft); border-color: var(--accent); }
 .bubble.assistant { align-self: flex-start; }
 .bubble.error { align-self: flex-start; background: var(--high-bg); border-color: var(--high); color: var(--high); }
+.bubble.restricted { background: var(--moderate-bg); border-color: var(--moderate); }
 .bubble.pending { color: var(--muted); font-style: italic; }
 .bubble p { margin: 0; }
 .bubble p + p, .bubble p + ul, .bubble ul + p { margin-top: 6px; }

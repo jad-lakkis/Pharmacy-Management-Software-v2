@@ -1092,7 +1092,9 @@ function chatText(text) {
   return out;
 }
 function chatBubble(kind, text, tools) {
-  return h("div", { class: `bubble ${kind}` },
+  // A refusal for the user's role starts with "Restricted access": show it in amber so it stands out.
+  const restricted = kind === "assistant" && /^restricted access/i.test(String(text).trim());
+  return h("div", { class: `bubble ${kind}${restricted ? " restricted" : ""}` },
     kind === "assistant" ? chatText(text) : h("p", {}, text),
     tools && tools.length ? h("div", { class: "used" }, `Looked at: ${[...new Set(tools)].map(label).join(", ")}`) : null);
 }

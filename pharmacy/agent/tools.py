@@ -132,8 +132,8 @@ def run_tool(app: PharmacyApp, user: User, name: str, arguments: Any) -> dict:
     if tool is None:
         return {"error": f"There is no tool called '{name}'."}
     if not is_available(app, user, tool):
-        return {"error": f"'{name}' is not available to this user ({user.role.value.lower()}). "
-                         "Tell them plainly that their account cannot do this."}
+        return {"error": f"Restricted access: '{name}' is not available to this user ({user.role.value.lower()}). "
+                         "Start your reply with 'Restricted access:' and tell them plainly that their role cannot see or do this."}
     if arguments is None:
         arguments = {}
     if not isinstance(arguments, dict):

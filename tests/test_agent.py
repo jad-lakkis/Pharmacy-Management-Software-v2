@@ -404,6 +404,14 @@ class LoopTests(DemoCase):
         self.assertIn("cashier", request["instructions"])
         self.assertIn("2026-11-10", request["instructions"])
 
+    def test_refusals_use_the_restricted_access_wording(self):
+        client = FakeClient(text_reply("ok"))
+        run_agent(self.app, self.users["cashier"], "hi", client=client)
+        self.assertIn('Start your reply with the words "Restricted access:"', client.requests[0]["instructions"])
+        refused = self.call("cashier", "patient_clinical_profile", patient="Omar Khoury")["error"]
+        self.assertTrue(refused.startswith("Restricted access:"))
+        self.assertIn("not available", refused)
+
     def test_patients_get_the_patient_rules(self):
         client = FakeClient(text_reply("ok"))
         run_agent(self.app, self.users["maya"], "hi", client=client)
