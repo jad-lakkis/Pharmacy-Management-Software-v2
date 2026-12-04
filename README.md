@@ -13,6 +13,14 @@ See [SPRINT.md](SPRINT.md) and [SPRINT2.md](SPRINT2.md) for the backlog and
 sprint reports, and [AI_ASSISTANT.md](AI_ASSISTANT.md) for how the assistant
 works.
 
+> **About the API key in our submission.** The ZIP we submitted contains a
+> working OpenAI API key, in the file **`.env`** in the project folder (next to
+> this README), so the AI assistant works when you run the app. We know an API
+> key should never be submitted or shared. It is included **only for this
+> demonstration**, is limited to this project, and will be revoked after
+> grading. It is not in the GitHub repository: if you cloned the project from
+> GitHub instead, add your own key as described in step 4.
+
 - [1. Run it](#1-run-it)
 - [2. Sign in](#2-sign-in)
 - [3. Try the AI assistant](#3-try-the-ai-assistant)
@@ -28,10 +36,11 @@ works.
 - **Python 3.11 or newer.** Check with `python --version` (Windows) or
   `python3 --version` (macOS / Linux). Get it from https://www.python.org/downloads/;
   on Windows, tick **"Add python.exe to PATH"** in the installer.
-- **An OpenAI API key**, only for the AI assistant (create one at
-  https://platform.openai.com/api-keys). The key is **not** included in this
-  project. Without a key everything else works and the Assistant screen says
-  what is missing.
+- **An OpenAI API key**, only for the AI assistant. Our submitted ZIP already
+  contains one, for demonstration only (see the note at the top). If you cloned
+  the project from GitHub, create one at https://platform.openai.com/api-keys.
+  Without a key everything else works and the Assistant screen says what is
+  missing.
 - Nothing else: the app itself uses only Python's standard library (SQLite for
   storage, a built-in web server, a plain HTML/JavaScript front end). The
   assistant needs one package, `openai`, installed in step 3.
@@ -59,7 +68,16 @@ the Command Prompt instead: `.venv\Scripts\activate.bat`.
 pip install -r requirements.txt
 ```
 
-**4. Add your OpenAI key.** Copy the example settings file to `.env`:
+**4. Add your OpenAI key.**
+
+*If you are running our submitted ZIP, skip this step:* the demonstration key
+is already in the file `.env` in the project folder, and the app reads it by
+itself at start-up. (On macOS, Finder hides files whose name starts with a dot:
+press Cmd+Shift+. to see it, or run `cat .env` in the terminal. On Windows it
+shows normally in File Explorer.) We know a key should not be submitted; it is
+there only for this demonstration and will be revoked after grading.
+
+*Otherwise,* copy the example settings file to `.env`:
 
 | Windows (PowerShell) | macOS / Linux |
 |---|---|
