@@ -33,6 +33,7 @@ from ..domain.enums import (
 from ..domain.models import Patient, Prescription, Product, PurchaseOrder, User
 from ..errors import NotFoundError, PharmacyError, ValidationError
 from ..services import PharmacyApp
+from ..services.inventory import PRODUCT_FIELD_LABELS
 from ..services.refills import BRANCHES
 from ..services.validation import require_int
 
@@ -337,8 +338,10 @@ def check_stock(app: PharmacyApp, user: User, name: str) -> dict:
         "expired_on_shelf": r["expired_on_shelf"],
         "reorder_point": r["reorder_point"],
         "below_reorder_point": r["below_reorder_point"],
-        "lots": [{"lot_number": lot.lot_number, "expiry_date": lot.expiry_date.isoformat(),
-                  "quantity": lot.quantity_on_hand} for lot in r["lots"]],
+        # Sellable lots first, in the order they leave the shelf (soonest expiry first); expired ones last.
+        "lots": [{"lot_number": lot["lot_number"], "expiry_date": _iso(lot["expiry_date"]),
+                  "quantity": lot["quantity_on_hand"], "expired": lot["expired"]}
+                 for lot in r["lots"] if lot["quantity_on_hand"] > 0],
     } for r in rows[:MAX_ROWS]]}
 
 
@@ -438,17 +441,25 @@ def receive_stock(app: PharmacyApp, user: User, name: str, lot_number: str, expi
        needs=(P.PURCHASE_VIEW,))
 def reorder_suggestions(app: PharmacyApp, user: User, include_all: bool = False) -> dict:
     rows = app.purchasing.suggestions(user, bool(include_all))
-    return {**_cut(rows), "suggestions": [{
-        "medicine": r["product"],
-        "needs_reorder": r["triggered"],
-        "on_hand": r["on_hand"],
-        "on_order": r["on_order"],
-        "already_in_pending_orders": r["pending_approval"],
-        "reorder_point": r["reorder_point"],
-        "suggested_quantity": r["suggested_quantity"],
-        "estimated_cost_at_default_cost": _money(r["estimated_cost_cents"]),
-        "explanation": r["explanation"],
-    } for r in rows[:MAX_ROWS]]}
+    suggestions = []
+    for r in rows[:MAX_ROWS]:
+        if r["incomplete"]:  # no calculation until someone fills in the product's purchasing details
+            suggestions.append({"medicine": r["product"], "needs_reorder": False, "on_hand": r["on_hand"],
+                                "missing_details": [PRODUCT_FIELD_LABELS[f] for f in r["missing"]],
+                                "explanation": r["explanation"]})
+            continue
+        suggestions.append({
+            "medicine": r["product"],
+            "needs_reorder": r["triggered"],
+            "on_hand": r["on_hand"],
+            "on_order": r["on_order"],
+            "already_in_pending_orders": r["pending_approval"],
+            "reorder_point": r["reorder_point"],
+            "suggested_quantity": r["suggested_quantity"],
+            "estimated_cost_at_default_cost": _money(r["estimated_cost_cents"]),
+            "explanation": r["explanation"],
+        })
+    return {**_cut(rows), "suggestions": suggestions}
 
 
 @_tool("list_purchase_orders",

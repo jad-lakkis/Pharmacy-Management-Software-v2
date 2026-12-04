@@ -45,3 +45,16 @@ class ConflictError(PharmacyError):
     """The action conflicts with existing data (duplicates, double payment...)."""
 
     status = 409
+
+
+class PasswordChangeRequired(PermissionDeniedError):
+    """The user must choose a new password before doing anything else."""
+
+
+class IncompleteProductError(ConflictError):
+    """A workflow needs product details that were left empty."""
+
+    def __init__(self, product, missing: list[str], labels: dict[str, str]):
+        names = ", ".join(labels.get(f, f) for f in missing)
+        super().__init__(f"{product.name} is missing {names}; fill in these details before continuing")
+        self.extra = {"product_id": product.id, "product_name": product.name, "missing": list(missing)}

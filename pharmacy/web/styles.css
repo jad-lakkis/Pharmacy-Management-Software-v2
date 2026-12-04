@@ -252,3 +252,18 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 /* Patient flow (mirrors the Figma refill screens) */
 .phone { max-width: 360px; }
 .phone .tile { min-height: 72px; }
+
+/* Status toasts: outcome of every action with a lasting effect */
+.toasts { position: fixed; right: 16px; bottom: 16px; z-index: 50; display: flex; flex-direction: column; gap: 8px; max-width: min(420px, calc(100vw - 32px)); }
+.toast { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--line); border-left-width: 4px; background: var(--panel); color: var(--text); box-shadow: 0 4px 14px rgba(0, 0, 0, .18); animation: toast-in .15s ease-out; }
+.toast.ok { border-left-color: var(--low); }
+.toast.error { border-left-color: var(--high); }
+.toast.info { border-left-color: var(--accent); }
+.toast-icon { font-weight: 700; width: 1.2em; text-align: center; }
+.toast.ok .toast-icon { color: var(--low); }
+.toast.error .toast-icon { color: var(--high); }
+.toast.info .toast-icon { color: var(--accent); }
+.toast-text { flex: 1; }
+.toast-close { border: 0; background: none; color: var(--muted); padding: 0 4px; min-height: 0; cursor: pointer; font-size: 18px; line-height: 1; }
+@keyframes toast-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .toast { animation: none; } }

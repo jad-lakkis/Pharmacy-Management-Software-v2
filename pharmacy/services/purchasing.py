@@ -8,6 +8,7 @@ from ..domain.enums import MovementReason, Permission, PurchaseDecisionType, Pur
 from ..domain.models import PurchaseDecision, PurchaseOrder, PurchaseOrderLine, User
 from ..errors import InvalidTransitionError, ValidationError
 from .context import Service, newest_first
+from .inventory import NEEDED_FOR_PURCHASING, PRODUCT_FIELD_LABELS
 from .suppliers import SupplierService
 from .validation import optional_text, require_int, require_text
 
@@ -27,6 +28,14 @@ class PurchasingService(Service):
     def calculate(self, product_id: str) -> dict[str, Any]:
         """Every value used in the reorder calculation for one product."""
         product = self.repos.products.get(product_id)
+        missing = self._inventory.missing_fields(product, NEEDED_FOR_PURCHASING)
+        if missing:
+            return {
+                "product_id": product.id, "product": product.name, "incomplete": True, "missing": missing,
+                "triggered": False, "on_hand": self._inventory.on_hand(product.id),
+                "explanation": "Cannot calculate a reorder suggestion until these details are filled in: "
+                               + ", ".join(PRODUCT_FIELD_LABELS[f] for f in missing),
+            }
         now = self.clock.now()
         since = now - timedelta(days=USAGE_WINDOW_DAYS)
         used = -sum(
@@ -52,6 +61,7 @@ class PurchasingService(Service):
         return {
             "product_id": product.id,
             "product": product.name,
+            "incomplete": False,
             "usage_window_days": USAGE_WINDOW_DAYS,
             "units_used_in_window": used,
             "avg_daily_usage": round(avg_daily, 2),
@@ -82,7 +92,8 @@ class PurchasingService(Service):
         self.access.require(actor, P.PURCHASE_VIEW)
         rows = [self.calculate(p.id) for p in self.repos.products.list()]
         if not include_all:
-            rows = [r for r in rows if r["triggered"]]
+            # Incomplete products always show, so someone fills them in.
+            rows = [r for r in rows if r["triggered"] or r["incomplete"]]
         return sorted(rows, key=lambda r: (-int(r["triggered"]), r["product"]))
 
     # ---- purchase orders (US6.2) ----------------------------------------
@@ -108,7 +119,12 @@ class PurchasingService(Service):
             for po in self.repos.purchase_orders.with_status(PurchaseOrderStatus.PENDING_APPROVAL)
             for line in po.lines
         }
-        rows = [self.calculate(pid) for pid in product_ids] if product_ids else self.suggestions(actor)
+        if product_ids:
+            for pid in product_ids:
+                self._inventory.require_complete(pid, NEEDED_FOR_PURCHASING)
+            rows = [self.calculate(pid) for pid in product_ids]
+        else:
+            rows = self.suggestions(actor)
         lines = []
         for row in rows:
             if not row["triggered"] or row["product_id"] in already_pending:
