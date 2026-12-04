@@ -67,8 +67,9 @@ pip install -r requirements.txt
 
 Open `.env` in a text editor (for example `notepad .env`) and replace
 `your-key-here` with your key, so the line reads `OPENAI_API_KEY=sk-...`. Save
-it. `.env` is ignored by git, so the key is never committed. (Instead of the
-file you can also set the `OPENAI_API_KEY` environment variable.)
+it. `.env` is ignored by git, so the key is never committed. Instead of the
+file you can also set the `OPENAI_API_KEY` environment variable; if both are
+set, the environment variable wins.
 
 **5. Start the app:**
 
@@ -212,7 +213,7 @@ thinks, no chat before a required password change).
 | The Assistant says "OPENAI_API_KEY is missing" | Create `.env` next to this README (step 4) and restart the app |
 | The Assistant says to replace 'your-key-here' | Open `.env`, paste your real key after `OPENAI_API_KEY=`, save, restart the app |
 | The Assistant says "the 'openai' package is missing" | Activate the virtual environment and run `pip install -r requirements.txt`, then restart |
-| "The AI service rejected the API key" | The key in `.env` is wrong or revoked: paste a new one and restart |
+| "The AI service rejected the API key" | The key in `.env` is wrong or revoked: paste a new one and restart. If an `OPENAI_API_KEY` environment variable is set on your computer, it is used instead of `.env`: fix or remove it |
 | "The AI service does not know the configured model" | Remove or change `OPENAI_MODEL` in `.env` |
 | `.env could not be read: save it as plain UTF-8` in the log | The file was saved as UTF-16 (PowerShell's `>` does that). Re-save it as UTF-8 in Notepad, or create it with `copy` as in step 4 |
 | Port 8000 is already in use | Start with `--port 9000` and open http://127.0.0.1:9000 |
