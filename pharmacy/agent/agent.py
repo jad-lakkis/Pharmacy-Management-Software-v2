@@ -27,6 +27,7 @@ from .tools import TOOLS, run_tool, tool_declarations
 
 log = logging.getLogger("pharmacy.agent")
 
+PLACEHOLDER_KEY = "your-key-here"  # what .env.example holds until someone pastes a real key
 MAX_STEPS = 8  # model round trips per message; a step may run several tools at once
 
 SYSTEM_PROMPT = """You are the assistant built into the Pharmacy Management Software of a small pharmacy.
@@ -90,8 +91,11 @@ def agent_status(client: Any = None) -> tuple[bool, str]:
         import openai  # noqa: F401
     except ImportError:
         return False, "The assistant is not set up: the 'openai' package is missing (pip install -r requirements.txt)."
-    if not os.environ.get("OPENAI_API_KEY", "").strip():
+    key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not key:
         return False, "The assistant is not set up: OPENAI_API_KEY is missing (put it in the .env file or set it as an environment variable)."
+    if key == PLACEHOLDER_KEY:
+        return False, "The assistant is not set up: replace 'your-key-here' in the .env file with your OpenAI API key, then restart the app."
     return True, ""
 
 

@@ -932,6 +932,14 @@ class ApiTests(DemoCase):
         self.assertIn("OPENAI_API_KEY", body["error"])
         self.assertFalse(info["available"])
 
+    def test_the_placeholder_key_from_env_example_is_explained(self):
+        api = Api(self.app)
+        token = self.login(api, "leila")
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "your-key-here"}),                 mock.patch.dict(sys.modules, {"openai": mock.MagicMock()}):
+            status, body = self.chat(api, token)
+        self.assertEqual(status, 503)
+        self.assertIn("replace 'your-key-here'", body["error"])
+
     def test_a_missing_openai_package_is_explained(self):
         api = Api(self.app)
         token = self.login(api, "leila")

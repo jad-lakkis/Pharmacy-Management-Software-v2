@@ -184,12 +184,12 @@ to the normal audit entry for the action itself. The chat marks it with a green
 | `pharmacy/agent/config.py` | model name and the `.env` reader |
 | `pharmacy/api/routes.py` | the chat endpoints; per-login conversations; message limits |
 | `pharmacy/web/app.js`, `styles.css` | the Assistant screen |
-| `tests/test_agent.py` | 103 automated tests |
+| `tests/test_agent.py` | 104 automated tests |
 | `Dockerfile`, `.github/workflows/ci-cd.yml` | container image and test, build, deploy pipeline |
 
 ## 7. How it was tested
 
-- **103 automated tests**, run without calling OpenAI (a fake model plays its part): who gets
+- **104 automated tests**, run without calling OpenAI (a fake model plays its part): who gets
   which tools; every tool on the demo data; refused calls; the write tools and their audit
   entries; the loop; the HTTP endpoints, including separate conversations, limits, and
   that no database lock is held while the model thinks. We also broke the permission rules
