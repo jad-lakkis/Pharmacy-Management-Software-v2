@@ -104,7 +104,7 @@ their name.
 | Signed in as | The assistant can |
 |---|---|
 | Pharmacist | stock and products; prescriptions with their clinical alerts and what blocks verification; the verification and refill-review queues; patient search; allergies and medication history (each view is audited) |
-| Technician | stock and products; patient search; prescriptions |
+| Technician | stock and products; patient search; prescriptions; receive a delivery into stock (after asking for a "yes") |
 | Cashier | dispensed orders waiting for payment; receipts; prescription status; product prices |
 | Manager, Owner | stock and stock alerts; reorder suggestions; purchase orders; suppliers; sales and operations reports; draft purchase orders |
 | Patient | their own refillable prescriptions, refill requests and order tracking; request and cancel their own refills |
@@ -117,12 +117,14 @@ disappears). Ask the assistant "what can I do?" to see the list for your account
 - **Same permissions as the user.** The model is only offered the tools that user
   may use, and each tool call is checked again by the service layer. A cashier's
   assistant cannot read allergies, a patient's cannot see another patient's data.
-- **Three write tools, all low-risk:** draft a purchase order (it always starts
-  as "Pending approval" and a manager or owner still decides), and request or
-  cancel a patient's own refill. The assistant must ask first and wait for a
-  "yes". Each write is audited as `ASSISTANT_ACTION`.
+- **Four write tools, all low-risk:** draft a purchase order (it always starts
+  as "Pending approval" and a manager or owner still decides), receive a
+  delivery into stock (only for users who may receive stock on the screen, such
+  as the technician), and request or cancel a patient's own refill. The
+  assistant must ask first and wait for a "yes". Each write is audited as
+  `ASSISTANT_ACTION`, next to the normal audit entry (for example `STOCK_RECEIVED`).
 - **It never verifies or dispenses prescriptions, resolves clinical alerts,
-  approves orders, takes payments, receives stock or changes users.** People do
+  approves orders, takes payments or changes users.** People do
   that on the screens. It gives no medical advice; it reports alerts exactly as
   stored.
 - **Conversations stay on the server**, one per login, and end when the user signs

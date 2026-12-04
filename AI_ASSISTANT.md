@@ -65,15 +65,15 @@ Access is enforced in four layers. Only the first three are security; the fourth
 the model behave well.
 
 **Layer 1: the menu.** Our app already gives every user a set of permissions from their
-role (plus any individual grants or revokes by the owner). Each of the 25 tools is tagged
+role (plus any individual grants or revokes by the owner). Each of the 26 tools is tagged
 with the permission it needs. When a message arrives we send OpenAI only the tools this
 user may use. The model cannot call a tool it was never told exists.
 
 | Signed in as | Tools offered | Examples |
 |---|---|---|
-| Owner, Manager | 12 of 25 | stock alerts, reorder suggestions, purchase orders, suppliers, sales reports, draft a purchase order |
+| Owner, Manager | 12 of 26 | stock alerts, reorder suggestions, purchase orders, suppliers, sales reports, draft a purchase order |
 | Pharmacist | 11 | prescriptions with their clinical alerts, verification queue, patient allergies and history, stock |
-| Technician | 7 | stock, products, patient search, prescriptions |
+| Technician | 8 | stock, products, patient search, prescriptions, receive a delivery into stock |
 | Cashier | 6 | unpaid orders, receipts, prescription status, product prices |
 | Patient | 6 | own refillable prescriptions, own refill requests, own order tracking, request or cancel own refill |
 
@@ -112,17 +112,21 @@ guess the data, and does not say whether it exists.
 ### What it will never do
 
 It never verifies or dispenses a prescription, resolves a clinical alert, approves a
-purchase order, takes a payment, receives stock, or changes users or permissions. Those
+purchase order, takes a payment, or changes users or permissions. Those
 decisions stay with the people and screens built for them. It also gives no medical
 advice: it reports alerts and records exactly as stored, and sends medical questions to
 the pharmacist.
 
-### The only things it can change (three tools)
+### The only things it can change (four tools)
 
 1. Draft a purchase order. It always starts as "Pending approval"; a manager or owner
    still decides.
-2. Request a refill (a patient, for their own prescription).
-3. Cancel a refill request (a patient, their own).
+2. Receive stock (a delivery into a lot). Only users who may receive stock on the screen
+   get this tool (the technician by default; the owner can grant it to others). It never
+   invents a lot number or expiry date: it asks. Expired stock is refused by the same
+   rule as the screen.
+3. Request a refill (a patient, for their own prescription).
+4. Cancel a refill request (a patient, their own).
 
 Before any of these the assistant must say what it is about to do and wait for the user to
 answer "yes". Each change is written to the audit log as `ASSISTANT_ACTION` under the
@@ -154,17 +158,17 @@ user's name, next to the normal audit entry for the action itself.
 
 | File | Role |
 |---|---|
-| `pharmacy/agent/tools.py` | the 25 tools, each tagged with who may use it; the per-user menu; the permission check and audit when a tool runs |
+| `pharmacy/agent/tools.py` | the 26 tools, each tagged with who may use it; the per-user menu; the permission check and audit when a tool runs |
 | `pharmacy/agent/agent.py` | the loop that talks to OpenAI, the rules given to the model, error handling |
 | `pharmacy/agent/config.py` | model name and the `.env` reader |
 | `pharmacy/api/routes.py` | the chat endpoints; per-login conversations; message limits |
 | `pharmacy/web/app.js`, `styles.css` | the Assistant screen |
-| `tests/test_agent.py` | 72 automated tests |
+| `tests/test_agent.py` | 78 automated tests |
 | `Dockerfile`, `.github/workflows/ci-cd.yml` | container image and test, build, deploy pipeline |
 
 ## 7. How it was tested
 
-- **72 automated tests**, run without calling OpenAI (a fake model plays its part): who gets
+- **78 automated tests**, run without calling OpenAI (a fake model plays its part): who gets
   which tools; every tool on the demo data; refused calls; the write tools and their audit
   entries; the loop; the HTTP endpoints, including separate conversations, limits, and
   that no database lock is held while the model thinks. We also broke the permission rules

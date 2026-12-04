@@ -151,7 +151,8 @@ class AccessTests(DemoCase):
 
     def test_a_patient_cannot_use_staff_tools(self):
         attempts = {"check_stock": {"name": "x"}, "search_patients": {"query": "x"}, "payable_orders": {},
-                    "sales_report": {}, "draft_purchase_order": {}, "product_info": {"name": "x"}}
+                    "sales_report": {}, "draft_purchase_order": {}, "product_info": {"name": "x"},
+                    "receive_stock": {"name": "x", "lot_number": "A", "expiry_date": "2030-01-01", "quantity": 1}}
         for name, arguments in attempts.items():
             self.assertIn("not available", self.call("maya", name, **arguments)["error"], name)
 
@@ -163,6 +164,8 @@ class AccessTests(DemoCase):
             (cashier, "check_stock", {"name": "warfarin"}),
             (cashier, "patient_clinical_profile", {"patient": "Omar Khoury"}),
             (cashier, "draft_purchase_order", {}),
+            (cashier, "receive_stock", {"name": "warfarin", "lot_number": "X1", "expiry_date": "2030-01-01", "quantity": 5}),
+            (leila, "receive_stock", {"name": "warfarin", "lot_number": "X1", "expiry_date": "2030-01-01", "quantity": 5}),
             (maya, "payable_orders", {}),
             (leila, "request_refill", {"prescription_id": "RX-1", "pickup_branch": "Main branch"}),
         ]:
@@ -323,6 +326,62 @@ class WriteToolTests(DemoCase):
     def test_nobody_but_buyers_can_draft(self):
         for username in ("leila", "karim", "cashier", "maya"):
             self.assertIn("not available", self.call(username, "draft_purchase_order")["error"], username)
+
+    RECEIVE = {"name": "warfarin", "lot_number": "NEW-1", "expiry_date": "2030-06-30", "quantity": 25}
+
+    def a_live_lot(self, name):
+        """A lot of ``name`` that has not expired (the demo data also holds an expired one)."""
+        lots = self.call("karim", "check_stock", name=name)["medicines"][0]["lots"]
+        return next(lot for lot in lots if lot["expiry_date"] > NOW.date().isoformat())
+
+    def test_a_technician_receives_stock_and_it_is_audited(self):
+        received_before = len(self.audit_actions("STOCK_RECEIVED"))
+        before = self.call("karim", "check_stock", name="warfarin")["medicines"][0]["on_hand"]
+        result = self.call("karim", "receive_stock", **self.RECEIVE)["received"]
+        self.assertEqual((result["lot_number"], result["units_added"], result["units_in_this_lot_now"]), ("NEW-1", 25, 25))
+        after = self.call("karim", "check_stock", name="warfarin")["medicines"][0]
+        self.assertEqual(after["on_hand"], before + 25)
+        self.assertIn("NEW-1", [lot["lot_number"] for lot in after["lots"]])
+        self.assertEqual([(e.actor_id, e.details["tool"]) for e in self.audit_actions("ASSISTANT_ACTION")],
+                         [(self.users["karim"].id, "receive_stock")])
+        self.assertEqual(len(self.audit_actions("STOCK_RECEIVED")), received_before + 1)  # the screen's own audit entry
+        self.assertTrue(self.app.audit.verify_chain(self.users["owner"])["valid"])
+
+    def test_receiving_into_an_existing_lot_adds_to_it(self):
+        lot = self.a_live_lot("lisinopril")
+        result = self.call("karim", "receive_stock", name="lisinopril", lot_number=lot["lot_number"],
+                           expiry_date=lot["expiry_date"], quantity=10)["received"]
+        self.assertEqual(result["units_in_this_lot_now"], lot["quantity"] + 10)
+
+    def test_bad_deliveries_are_refused_and_change_nothing(self):
+        lot = self.a_live_lot("lisinopril")
+        movements, audit = len(self.repos.movements.list()), self.repos.audit.count()
+        bad = {
+            "expired": {**self.RECEIVE, "expiry_date": "2020-01-01"},
+            "zero units": {**self.RECEIVE, "quantity": 0},
+            "not a date": {**self.RECEIVE, "expiry_date": "soon"},
+            "unknown medicine": {**self.RECEIVE, "name": "unobtainium"},
+            "wrong expiry for a known lot": {"name": "lisinopril", "lot_number": lot["lot_number"],
+                                             "expiry_date": "2031-01-01", "quantity": 5},
+            "expired lot already on the shelf": {"name": "amoxicillin", "lot_number": "AMX2399",
+                                                 "expiry_date": "2026-10-21", "quantity": 5},
+        }
+        for label, arguments in bad.items():
+            self.assertIn("error", self.call("karim", "receive_stock", **arguments), label)
+        self.assertEqual((len(self.repos.movements.list()), self.repos.audit.count()), (movements, audit))
+
+    def test_only_people_who_may_receive_stock_get_the_tool(self):
+        movements, received = len(self.repos.movements.list()), len(self.audit_actions("STOCK_RECEIVED"))
+        for username in ("leila", "cashier", "manager", "owner", "maya"):
+            self.assertIn("not available", self.call(username, "receive_stock", **self.RECEIVE)["error"], username)
+        self.assertEqual(len(self.repos.movements.list()), movements)
+        self.assertEqual(len(self.audit_actions("STOCK_RECEIVED")), received)
+
+    def test_an_owner_can_grant_receiving_and_the_assistant_follows(self):
+        self.assertNotIn("receive_stock", self.tool_names("leila"))
+        self.app.access.grant_permission(self.users["owner"], self.users["leila"].id, "inventory.receive")
+        self.assertIn("receive_stock", self.tool_names("leila"))
+        self.assertNotIn("error", self.call("leila", "receive_stock", **self.RECEIVE))
 
     def test_a_patient_requests_and_cancels_their_own_refill(self):
         options = self.call("maya", "my_refillable_prescriptions")["prescriptions"]

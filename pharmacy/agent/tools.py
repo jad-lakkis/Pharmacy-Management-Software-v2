@@ -34,6 +34,7 @@ from ..domain.models import Patient, Prescription, Product, PurchaseOrder, User
 from ..errors import NotFoundError, PharmacyError, ValidationError
 from ..services import PharmacyApp
 from ..services.refills import BRANCHES
+from ..services.validation import require_int
 
 log = logging.getLogger("pharmacy.agent")
 
@@ -48,7 +49,6 @@ PEOPLE_DO_ON_SCREENS = [
     "resolve clinical alerts",
     "approve or reject purchase orders",
     "record payments or sales",
-    "receive stock",
     "create or change users, roles or permissions",
 ]
 
@@ -397,6 +397,34 @@ def stock_alerts(app: PharmacyApp, user: User, near_expiry_days: int = 90) -> di
     alerts = app.inventory.inventory_alerts(user, near_expiry_days)
     keep = ("type", "severity", "message", "product", "lot_number", "expiry_date", "days_left", "quantity", "on_hand")
     return {**_cut(alerts), "alerts": [{k: a[k] for k in keep if k in a} for a in alerts[:MAX_ROWS]]}
+
+
+@_tool("receive_stock",
+       "WRITE. Receive a delivery of one medicine into stock: the quantity is added to the lot (a new lot, or more "
+       "units of a lot already recorded with the same expiry date). It needs the medicine, the lot number printed on "
+       "the pack, the expiry date and the quantity. Ask the user for anything they did not give: never invent a lot "
+       "number, an expiry date or a quantity. Only call it after the user has said yes.",
+       _schema(
+           ["name", "lot_number", "expiry_date", "quantity"],
+           name=_str("Medicine name or part of it, e.g. 'Amoxicillin'."),
+           lot_number=_str("Lot (batch) number printed on the pack, e.g. 'AB1234'."),
+           expiry_date=_str("Expiry date printed on the pack, written YYYY-MM-DD."),
+           quantity=_int("Number of units received."),
+           supplier=_str("Who delivered it. Optional.")),
+       needs=(P.INVENTORY_RECEIVE,), writes=True)
+def receive_stock(app: PharmacyApp, user: User, name: str, lot_number: str, expiry_date: str, quantity: int,
+                  supplier: Optional[str] = None) -> dict:
+    app.access.require(user, P.INVENTORY_RECEIVE)  # same check as the screen, before anything is looked up
+    product = _one_product(app, name)
+    units = require_int(quantity, "quantity", 1, 100_000)
+    lot = app.inventory.receive(user, product.id, lot_number, expiry_date, units, supplier, source="assistant")
+    return {"received": {
+        "medicine": _product_label(product),
+        "lot_number": lot.lot_number,
+        "expiry_date": lot.expiry_date.isoformat(),
+        "units_added": units,
+        "units_in_this_lot_now": lot.quantity_on_hand,
+    }, "units_on_hand_now": app.inventory.on_hand(product.id)}
 
 
 # --------------------------------------------------------------------------
