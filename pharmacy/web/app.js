@@ -1359,12 +1359,17 @@ function chatText(text) {
   }
   return out;
 }
+// tools: [{name, ok, writes}] from the server. Reads are listed as "Looked at", successful writes as "Changed".
 function chatBubble(kind, text, tools) {
   // A refusal for the user's role starts with "Restricted access": show it in amber so it stands out.
   const restricted = kind === "assistant" && /^restricted access/i.test(String(text).trim());
+  const names = (list) => [...new Set(list.map((t) => label(t.name)))].join(", ");
+  const looked = (tools || []).filter((t) => !t.writes);
+  const changed = (tools || []).filter((t) => t.writes && t.ok);
   return h("div", { class: `bubble ${kind}${restricted ? " restricted" : ""}` },
     kind === "assistant" ? chatText(text) : h("p", {}, text),
-    tools && tools.length ? h("div", { class: "used" }, `Looked at: ${[...new Set(tools)].map(label).join(", ")}`) : null);
+    looked.length ? h("div", { class: "used" }, `Looked at: ${names(looked)}`) : null,
+    changed.length ? h("div", { class: "used changed" }, `Changed: ${names(changed)} (saved, and shown on every screen)`) : null);
 }
 
 VIEWS.assistant = async (el, refresh) => {
@@ -1395,7 +1400,10 @@ VIEWS.assistant = async (el, refresh) => {
     add(log, waiting); toBottom();
     try {
       const reply = await POST("/api/agent/chat", { message: text });
-      waiting.replaceWith(chatBubble("assistant", reply.answer, reply.tools_used.map((t) => t.name)));
+      waiting.replaceWith(chatBubble("assistant", reply.answer, reply.tools_used));
+      // Same status toast as a change made on a screen.
+      const saved = [...new Set(reply.tools_used.filter((t) => t.writes && t.ok).map((t) => label(t.name)))];
+      if (saved.length) toast(`The assistant saved a change: ${saved.join(", ")}`, "ok");
     } catch (err) {
       waiting.replaceWith(chatBubble("error", err.message));
     } finally {
@@ -1412,7 +1420,7 @@ VIEWS.assistant = async (el, refresh) => {
     h("button", { type: "button", onclick: () => quiet(POST("/api/agent/reset").then(refresh)) }, "New chat"));
   add(el, head,
     h("p", { class: "small muted" },
-      `It works as ${state.me.user.display_name} (${label(state.me.user.role)}): it can only see and do what your account can, and it asks before it changes anything. `
+      `It works as ${state.me.user.display_name} (${label(state.me.user.role)}): it can only see and change what your account can, and it asks for a "yes" before it changes anything. Changes are saved straight away and show on every screen. `
       + "It never verifies, dispenses, approves or takes payments: you do that on the screens."),
     log, history.messages.length || !starters.length ? null : chips, form);
   toBottom();

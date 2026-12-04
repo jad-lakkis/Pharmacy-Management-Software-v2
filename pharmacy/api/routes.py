@@ -463,7 +463,7 @@ class Api:
             thread["previous"] = reply.response_id
             thread["messages"] += [
                 {"role": "user", "text": message},
-                {"role": "assistant", "text": reply.answer, "tools": [t["name"] for t in reply.tools_used]},
+                {"role": "assistant", "text": reply.answer, "tools": list(reply.tools_used)},
             ]
             del thread["messages"][:-AGENT_HISTORY_KEPT]
         return {"answer": reply.answer, "tools_used": reply.tools_used}

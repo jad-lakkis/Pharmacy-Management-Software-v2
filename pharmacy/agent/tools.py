@@ -11,6 +11,12 @@ this safe in a pharmacy, where different people may see different things:
    That keeps it from trying things that would fail. It is not the security
    boundary: ``run_tool`` re-checks, and the services check again.
 
+Write tools (marked ``writes=True``) change the database exactly as the
+matching screen does: adding or editing a product, adding or removing stock,
+receiving a delivery, adding a patient or a supplier, and so on. The change is
+visible on every screen straight away, and it is audited twice: once by the
+service, as if the user had clicked, and once as ``ASSISTANT_ACTION``.
+
 Tools never decide anything clinical or financial. Verifying or dispensing a
 prescription, resolving an alert, approving an order and taking a payment
 stay with the people and screens built for them.
@@ -21,6 +27,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Optional
 
 from ..domain.enums import (
@@ -31,9 +38,9 @@ from ..domain.enums import (
     Role,
 )
 from ..domain.models import Patient, Prescription, Product, PurchaseOrder, User
-from ..errors import NotFoundError, PharmacyError, ValidationError
+from ..errors import ConflictError, IncompleteProductError, NotFoundError, PharmacyError, ValidationError
 from ..services import PharmacyApp
-from ..services.inventory import PRODUCT_FIELD_LABELS
+from ..services.inventory import OPTIONAL_PRODUCT_FIELDS, PRODUCT_FIELD_LABELS
 from ..services.refills import BRANCHES
 from ..services.validation import require_int
 
@@ -51,6 +58,7 @@ PEOPLE_DO_ON_SCREENS = [
     "approve or reject purchase orders",
     "record payments or sales",
     "create or change users, roles or permissions",
+    "create patient logins or reset passwords",
 ]
 
 
@@ -152,6 +160,13 @@ def run_tool(app: PharmacyApp, user: User, name: str, arguments: Any) -> dict:
             if tool.writes:
                 app.audit.record(user, "ASSISTANT_ACTION", "Assistant", None, {"tool": name, "arguments": arguments})
         return result
+    except IncompleteProductError as exc:
+        # The screens send the user to a form to fill these in; the assistant can offer the same.
+        missing = [PRODUCT_FIELD_LABELS.get(f, f) for f in exc.extra["missing"]]
+        hint = ("Tell the user which details are missing and offer to fill them in with update_product "
+                "once they give you the values." if is_available(app, user, TOOLS["update_product"])
+                else "Tell the user which details are missing and who can fill them in (a manager).")
+        return {"error": exc.message, "medicine": exc.extra["product_name"], "missing_details": missing, "next_step": hint}
     except PharmacyError as exc:
         return {"error": exc.message}
     except Exception:  # a bug in a tool must not end the whole chat
@@ -188,6 +203,24 @@ def _enum_value(enum_cls, value: Any, label: str) -> Optional[str]:
     if wanted not in {e.value for e in enum_cls}:
         raise ValidationError(f"{label} must be one of: {', '.join(e.value for e in enum_cls)}")
     return wanted
+
+
+def _cents(value: Any, label: str) -> Optional[int]:
+    """A price the user typed ("12.50", "$12.5", 12) as whole cents, so the model never converts money itself."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, bool):
+        raise ValidationError(f"{label} must be an amount such as 12.50")
+    text = str(value).strip().replace("$", "").replace(",", "").strip()
+    try:
+        amount = Decimal(text)
+    except InvalidOperation:
+        raise ValidationError(f"{label} must be an amount such as 12.50") from None
+    if not amount.is_finite() or amount < 0:
+        raise ValidationError(f"{label} must be zero or more")
+    if amount != amount.quantize(Decimal("0.01")):
+        raise ValidationError(f"{label} can have at most two decimals (cents)")
+    return int(amount * 100)
 
 
 def _cut(rows: list, limit: int = MAX_ROWS) -> dict:
@@ -249,6 +282,30 @@ def _one_patient(app: PharmacyApp, user: User, text: Any) -> Patient:
 
 def _product_label(product: Optional[Product], fallback: str = "") -> str:
     return f"{product.name} {product.strength}" if product else fallback
+
+
+def _missing_details(product: Product) -> list[str]:
+    """Product details left empty (the screens mark such a product 'Incomplete')."""
+    return [PRODUCT_FIELD_LABELS[f] for f in OPTIONAL_PRODUCT_FIELDS
+            if f != "max_daily_quantity" and getattr(product, f) is None]
+
+
+def _one_supplier(app: PharmacyApp, user: User, text: Any):
+    """One active supplier by (part of) its name; the list comes through the permission-checked service."""
+    listed = app.suppliers.list_suppliers(user)
+    query = str(text or "").strip().lower()
+    if not query:
+        raise ValidationError("a supplier name is required")
+    matches = [s for s in listed if s.name.lower() == query] or [s for s in listed if query in s.name.lower()]
+    if len(matches) != 1:
+        names = ", ".join(s.name for s in listed) or "none"
+        raise NotFoundError(f"'{text}' does not match exactly one listed supplier. Listed suppliers: {names}.")
+    return matches[0]
+
+
+def _patient_view(patient: Patient) -> dict:
+    return {"id": patient.id, "name": patient.full_name, "date_of_birth": patient.date_of_birth.isoformat(),
+            "phone": patient.phone, "email": patient.email, "address": patient.address}
 
 
 def _rx_row(app: PharmacyApp, rx: Prescription) -> dict:
@@ -365,7 +422,8 @@ def list_stock(app: PharmacyApp, user: User) -> dict:
 
 @_tool("product_info",
        "Catalogue details of a medicine: strength, form, active ingredients, selling price, whether it needs a "
-       "prescription and its barcode. Use it for questions about price or what a product is.",
+       "prescription, its barcode and any details still missing. Use it for questions about price or what a product "
+       "is, and to see the current values before changing a product.",
        _schema(["name"], name=_str("Medicine name or part of it.")),
        staff_only=True)
 def product_info(app: PharmacyApp, user: User, name: str) -> dict:
@@ -374,6 +432,9 @@ def product_info(app: PharmacyApp, user: User, name: str) -> dict:
         raise NotFoundError(f"No medicine matches '{name}'.")
     # The purchase cost is commercial information: only people who buy or manage products see it.
     sees_cost = app.access.has(user, P.PURCHASE_VIEW) or app.access.has(user, P.PRODUCT_MANAGE)
+    # Same rule as InventoryService.update_product: others may only fill in what is still empty.
+    may_change = ("any detail" if app.access.has(user, P.PRODUCT_MANAGE)
+                  else "only details that are still empty (missing_details); a manager changes the rest")
     medicines = []
     for p in app.inventory.list_products(user):
         if p.id not in wanted:
@@ -388,6 +449,12 @@ def product_info(app: PharmacyApp, user: User, name: str) -> dict:
         }
         if sees_cost:
             info["default_purchase_cost"] = _money(p.unit_cost_cents)
+            info["reorder_point"] = p.reorder_point
+            info["safety_stock"] = p.safety_stock
+            info["supplier_lead_time_days"] = p.lead_time_days
+        info["max_units_per_day"] = p.max_daily_quantity
+        info["missing_details"] = _missing_details(p)
+        info["this_user_may_change"] = may_change
         medicines.append(info)
     return {"medicines": medicines[:MAX_ROWS]}
 
@@ -430,13 +497,218 @@ def receive_stock(app: PharmacyApp, user: User, name: str, lot_number: str, expi
     }, "units_on_hand_now": app.inventory.on_hand(product.id)}
 
 
+
+# --------------------------------------------------------------------------
+# Changing the catalogue (Products screen) and stock (Modify stock screen)
+# --------------------------------------------------------------------------
+
+# Product details the assistant can set, by the name the model uses -> (Product field, kind of value).
+# The model sends a list of {"detail", "value"} pairs rather than one argument per detail: given many
+# optional arguments, models tend to fill every one with a default (0, false, ""), which would silently
+# overwrite real values. With pairs, only the details it names can change.
+_PRODUCT_DETAILS = {
+    "selling_price": ("unit_price_cents", "money"),
+    "purchase_cost": ("unit_cost_cents", "money"),
+    "name": ("name", "text"),
+    "strength": ("strength", "text"),
+    "dosage_form": ("dosage_form", "text"),
+    "active_ingredients": ("ingredients", "list"),
+    "barcode": ("gtin", "text"),
+    "requires_prescription": ("requires_prescription", "yes_no"),
+    "reorder_point": ("reorder_point", "int"),
+    "safety_stock": ("safety_stock", "int"),
+    "lead_time_days": ("lead_time_days", "int"),
+    "max_units_per_day": ("max_daily_quantity", "int"),
+}
+_MONEY_FIELDS = {"unit_price_cents", "unit_cost_cents"}
+_YES, _NO = ("yes", "true", "y", "1"), ("no", "false", "n", "0")
+
+
+def _detail_value(detail: str, value: Any) -> Any:
+    field_name, kind = _PRODUCT_DETAILS[detail]
+    label = detail.replace("_", " ")
+    if kind == "money":
+        return _cents(value, label)
+    if kind == "int":
+        return require_int(value, label)  # the service checks the allowed range
+    if kind == "list":
+        return value if isinstance(value, list) else [v for v in str(value).split(",") if v.strip()]
+    if kind == "yes_no":
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text not in _YES + _NO:
+            raise ValidationError(f"{label} must be yes or no")
+        return text in _YES
+    return value
+
+
+def _product_changes(pairs: Any, allowed: tuple[str, ...]) -> dict:
+    """[{"detail": ..., "value": ...}] -> {Product field: value}."""
+    if pairs in (None, ""):
+        return {}
+    if not isinstance(pairs, list) or not all(isinstance(p, dict) for p in pairs):
+        raise ValidationError('changes must be a list of {"detail": ..., "value": ...}')
+    changes: dict[str, Any] = {}
+    for pair in pairs:
+        detail = str(pair.get("detail", "")).strip().lower()
+        if detail not in allowed:
+            raise ValidationError(f"unknown detail '{detail}'. Allowed: {', '.join(allowed)}")
+        field_name = _PRODUCT_DETAILS[detail][0]
+        if field_name in changes:
+            raise ValidationError(f"{detail} is given twice")
+        changes[field_name] = _detail_value(detail, pair.get("value"))
+    return changes
+
+
+def _details_schema(allowed: tuple[str, ...], description: str) -> dict:
+    return {"type": "array", "description": description, "items": {
+        "type": "object",
+        "properties": {
+            "detail": _str("Which detail.", enum=list(allowed)),
+            "value": _str("The new value, as the user said it. Prices in dollars such as '12.50'; "
+                          "requires_prescription 'yes' or 'no'; several active ingredients separated by commas."),
+        },
+        "required": ["detail", "value"],
+    }}
+
+
+def _shown(field_name: str, value: Any) -> Any:
+    return _money(value) if field_name in _MONEY_FIELDS else value
+
+
+_ADD_EXTRA_DETAILS = ("dosage_form", "barcode", "purchase_cost", "reorder_point", "safety_stock", "lead_time_days",
+                      "max_units_per_day")
+
+
+@_tool("add_product",
+       "WRITE. Add a new medicine to the catalogue (the Products screen). Name, active ingredients, strength, "
+       "selling price and whether it needs a prescription are required: ask for any the user did not give. "
+       "Other details are optional; put in other_details only the ones the user gave. Never invent a value. "
+       "Only call it after the user has said yes.",
+       _schema(["name", "active_ingredients", "strength", "selling_price", "requires_prescription"],
+               name=_str("Medicine name without the strength, e.g. 'Metformin'."),
+               active_ingredients={"type": "array", "items": {"type": "string"},
+                                   "description": "Active ingredients, e.g. ['metformin']."},
+               strength=_str("Strength, e.g. '850 mg'."),
+               selling_price=_str("Customer price per unit in dollars, as the user said it, e.g. '0.25'."),
+               requires_prescription=_bool("true if it may only be sold on a prescription, false for over the counter."),
+               other_details=_details_schema(_ADD_EXTRA_DETAILS, "Only details the user gave. Leave out otherwise.")),
+       needs=(P.PRODUCT_MANAGE,), writes=True)
+def add_product(app: PharmacyApp, user: User, name: str, active_ingredients: Any, strength: str, selling_price: Any,
+                requires_prescription: Any, other_details: Optional[list] = None) -> dict:
+    app.access.require(user, P.PRODUCT_MANAGE)
+    fields = _product_changes(other_details, _ADD_EXTRA_DETAILS)
+    fields.update(_product_changes([
+        {"detail": "active_ingredients", "value": active_ingredients},
+        {"detail": "selling_price", "value": selling_price},
+        {"detail": "requires_prescription", "value": requires_prescription},
+    ], ("active_ingredients", "selling_price", "requires_prescription")))
+    wanted = f"{str(name).strip()} {str(strength).strip()}".lower()
+    twin = next((p for p in app.repos.products.list() if _product_label(p).lower() == wanted), None)
+    if twin:
+        raise ConflictError(f"{_product_label(twin)} is already in the catalogue. Use update_product to change it.")
+    product = app.inventory.add_product(
+        user, name, fields.get("gtin"), fields["ingredients"], strength, fields.get("dosage_form"),
+        fields["unit_price_cents"], fields.get("unit_cost_cents"), fields["requires_prescription"],
+        fields.get("reorder_point"), fields.get("safety_stock"), fields.get("lead_time_days"),
+        fields.get("max_daily_quantity"))
+    return {"added": {
+        "medicine": _product_label(product),
+        "active_ingredients": product.ingredients,
+        "selling_price": _money(product.unit_price_cents),
+        "requires_prescription": product.requires_prescription,
+        "dosage_form": product.dosage_form,
+        "barcode": product.gtin,
+    }, "missing_details": _missing_details(product),
+        "note": "It has no stock yet. Stock is added by receiving a delivery or on the Modify stock screen."}
+
+
+@_tool("update_product",
+       "WRITE. Change details of a medicine already in the catalogue, such as its selling price, purchase cost, "
+       "reorder point or barcode. List in changes only the details the user asked to change. People who do not "
+       "manage products may only fill in details that are still empty: look the product up with product_info "
+       "first, which says what this user may change and the current values, and do not offer a change they may "
+       "not make. Tell the user the current value and the new one. Only call it after the user has said yes.",
+       _schema(["name", "changes"],
+               name=_str("The medicine to change, by its current name and strength, e.g. 'Amoxicillin 500 mg'."),
+               changes=_details_schema(tuple(_PRODUCT_DETAILS),
+                                       "One entry per detail to change. 'name' renames the medicine.")),
+       staff_only=True, writes=True)
+def update_product(app: PharmacyApp, user: User, name: str, changes: Any) -> dict:
+    app.access.require_staff(user)
+    product = _one_product(app, name)
+    fields = _product_changes(changes, tuple(_PRODUCT_DETAILS))
+    if not fields:
+        raise ValidationError("say what to change (for example the selling price)")
+    before = {k: getattr(product, k) for k in fields}
+    updated = app.inventory.update_product(user, product.id, **fields)
+    changed = {PRODUCT_FIELD_LABELS[k]: {"from": _shown(k, before[k]), "to": _shown(k, getattr(updated, k))}
+               for k in fields if before[k] != getattr(updated, k)}
+    result = {"medicine": _product_label(updated), "changed": changed, "missing_details": _missing_details(updated)}
+    if not changed:
+        result["note"] = "Nothing changed: these details already had these values."
+    return result
+
+
+@_tool("add_stock",
+       "WRITE. Add units straight to stock without a delivery or purchase order (the Modify stock screen), for "
+       "example stock found in the back room or a count correction. For a delivery from a supplier use "
+       "receive_stock instead if you have it. Needs the medicine, lot number, expiry date and quantity: ask for "
+       "anything missing and never invent them. Only call it after the user has said yes.",
+       _schema(["name", "lot_number", "expiry_date", "quantity"],
+               name=_str("Medicine name or part of it."),
+               lot_number=_str("Lot (batch) number printed on the pack."),
+               expiry_date=_str("Expiry date printed on the pack, written YYYY-MM-DD."),
+               quantity=_int("Number of units to add."),
+               note=_str("Why the stock is added. Optional.")),
+       needs=(P.INVENTORY_ADJUST,), writes=True)
+def add_stock(app: PharmacyApp, user: User, name: str, lot_number: str, expiry_date: str, quantity: int,
+              note: Optional[str] = None) -> dict:
+    app.access.require(user, P.INVENTORY_ADJUST)
+    product = _one_product(app, name)
+    lot = app.inventory.add_stock(user, product.id, lot_number, expiry_date, quantity, note)
+    return {"added": {"medicine": _product_label(product), "lot_number": lot.lot_number,
+                      "expiry_date": lot.expiry_date.isoformat(), "units_added": require_int(quantity, "quantity", 1, 100_000),
+                      "units_in_this_lot_now": lot.quantity_on_hand},
+            "units_on_hand_now": app.inventory.on_hand(product.id)}
+
+
+@_tool("remove_stock",
+       "WRITE. Take units out of stock (the Modify stock screen), for example damaged, expired or returned stock, "
+       "or a count correction. With a lot number the units come from that lot (expired lots too); without one "
+       "they come from the sellable lots that expire soonest. A reason is required: ask for it. "
+       "Only call it after the user has said yes.",
+       _schema(["name", "quantity", "reason"],
+               name=_str("Medicine name or part of it."),
+               quantity=_int("Number of units to remove."),
+               reason=_str("Why, e.g. 'Damaged', 'Expired', 'Count correction', 'Returned to supplier'."),
+               lot_number=_str("Only from this lot. Optional.")),
+       needs=(P.INVENTORY_ADJUST,), writes=True)
+def remove_stock(app: PharmacyApp, user: User, name: str, quantity: int, reason: str,
+                 lot_number: Optional[str] = None) -> dict:
+    app.access.require(user, P.INVENTORY_ADJUST)
+    product = _one_product(app, name)
+    lot_id = None
+    if lot_number:
+        wanted = str(lot_number).strip().upper()
+        lot = next((l for l in app.repos.lots.for_product(product.id) if l.lot_number.upper() == wanted), None)
+        if lot is None:
+            raise NotFoundError(f"{_product_label(product)} has no lot {lot_number}.")
+        lot_id = lot.id
+    result = app.inventory.remove_stock(user, product.id, quantity, reason, lot_id)
+    return {"removed": {"medicine": _product_label(product), "units": result["quantity"], "reason": reason,
+                        "from_lots": [{"lot_number": a.lot_number, "units": a.quantity} for a in result["allocations"]]},
+            "sellable_units_left": result["on_hand"]}
+
 # --------------------------------------------------------------------------
 # Purchasing (purchasing.view)
 # --------------------------------------------------------------------------
 
 @_tool("reorder_suggestions",
        "Medicines that should be reordered, with the numbers behind each suggestion (usage, on hand, on order, "
-       "target) and an explanation. Use it for 'what should we order'.",
+       "target) and an explanation. Products with missing purchasing details are listed with what is missing. "
+       "Use it for 'what should we order'.",
        _schema(include_all=_bool("true to list every medicine, not only the ones that need reordering.")),
        needs=(P.PURCHASE_VIEW,))
 def reorder_suggestions(app: PharmacyApp, user: User, include_all: bool = False) -> dict:
@@ -500,20 +772,47 @@ def draft_purchase_order(app: PharmacyApp, user: User, product_names: Optional[l
     if product_names is not None and not isinstance(product_names, list):
         raise ValidationError("product_names must be a list of medicine names")
     product_ids = [_one_product(app, n).id for n in (product_names or [])]
-    supplier = None
-    if supplier_name:
-        listed = app.suppliers.list_suppliers(user)
-        query = str(supplier_name).strip().lower()
-        matches = [s for s in listed if s.name.lower() == query] or [s for s in listed if query in s.name.lower()]
-        if len(matches) != 1:
-            names = ", ".join(s.name for s in listed) or "none"
-            raise NotFoundError(f"'{supplier_name}' does not match exactly one listed supplier. Listed suppliers: {names}.")
-        supplier = matches[0]
+    supplier = _one_supplier(app, user, supplier_name) if supplier_name else None
     po = app.purchasing.create_purchase_order(
         user, product_ids or None, supplier.name if supplier else "Default supplier", supplier.id if supplier else None)
     return {"purchase_order": _po_view(po),
             "note": "Drafted and waiting for approval. A manager or owner must approve it on the Purchase orders screen."}
 
+
+
+@_tool("add_supplier",
+       "WRITE. Add a supplier to the supplier directory. Only the name is required. Only call it after the user "
+       "has said yes.",
+       _schema(["name"], name=_str("Supplier (company) name."), contact_name=_str("Contact person. Optional."),
+               phone=_str("Phone. Optional."), email=_str("Email. Optional."), address=_str("Address. Optional.")),
+       needs=(P.PURCHASE_DECIDE,), writes=True)
+def add_supplier(app: PharmacyApp, user: User, name: str, contact_name: Optional[str] = None,
+                 phone: Optional[str] = None, email: Optional[str] = None, address: Optional[str] = None) -> dict:
+    supplier = app.suppliers.create_supplier(user, name, contact_name, phone, email, address)
+    return {"added": {"name": supplier.name, "contact": supplier.contact_name, "phone": supplier.phone,
+                      "email": supplier.email, "address": supplier.address}}
+
+
+@_tool("set_supplier_price",
+       "WRITE. Set what a supplier charges per unit of a medicine (its price list), adding the medicine to the "
+       "list if needed. This is the supplier's cost, not the customer price: for the customer price use "
+       "update_product. Only call it after the user has said yes.",
+       _schema(["supplier", "name", "unit_cost"],
+               supplier=_str("A listed supplier, by name."),
+               name=_str("Medicine name or part of it."),
+               unit_cost=_str("Cost per unit in dollars, exactly as the user said it, e.g. '0.35'.")),
+       needs=(P.PURCHASE_DECIDE,), writes=True)
+def set_supplier_price(app: PharmacyApp, user: User, supplier: str, name: str, unit_cost: Any) -> dict:
+    app.access.require(user, P.PURCHASE_DECIDE)
+    found = _one_supplier(app, user, supplier)
+    product = _one_product(app, name)
+    previous = app.suppliers.price_for(found, product.id)
+    cents = _cents(unit_cost, "unit cost")
+    if cents is None:
+        raise ValidationError("unit cost is required")
+    updated = app.suppliers.set_price(user, found.id, product.id, cents)
+    return {"supplier": updated.name, "medicine": _product_label(product),
+            "unit_cost": {"from": _money(previous), "to": _money(cents)}}
 
 # --------------------------------------------------------------------------
 # Patients and prescriptions
@@ -530,6 +829,46 @@ def search_patients(app: PharmacyApp, user: User, query: str) -> dict:
         "phone": p.phone, "email": p.email,
     } for p in found[:MAX_PATIENT_ROWS]]}
 
+
+
+@_tool("add_patient",
+       "WRITE. Register a new patient (first name, last name and date of birth required; phone, email and address "
+       "optional). Allergies are recorded by staff on the patient screen, not by you. Only call it after the user "
+       "has said yes.",
+       _schema(["first_name", "last_name", "date_of_birth"],
+               first_name=_str("First name."), last_name=_str("Last name."),
+               date_of_birth=_str("Date of birth, written YYYY-MM-DD."),
+               phone=_str("Phone. Optional."), email=_str("Email. Optional."), address=_str("Address. Optional.")),
+       needs=(P.PATIENT_WRITE,), writes=True)
+def add_patient(app: PharmacyApp, user: User, first_name: str, last_name: str, date_of_birth: str,
+                phone: Optional[str] = None, email: Optional[str] = None, address: Optional[str] = None) -> dict:
+    patient = app.patients.create_patient(user, first_name, last_name, date_of_birth, phone, email, address)
+    return {"added": _patient_view(patient)}
+
+
+@_tool("update_patient",
+       "WRITE. Change a patient's details: name, date of birth, phone, email or address. Give only the details to "
+       "change. Only call it after the user has said yes.",
+       _schema(["patient"],
+               patient=_str("The patient's current name or id."),
+               first_name=_str("New first name."), last_name=_str("New last name."),
+               date_of_birth=_str("New date of birth, YYYY-MM-DD."),
+               phone=_str("New phone."), email=_str("New email."), address=_str("New address.")),
+       needs=(P.PATIENT_WRITE,), writes=True)
+def update_patient(app: PharmacyApp, user: User, patient: str, **details: Any) -> dict:
+    app.access.require(user, P.PATIENT_WRITE)
+    target = _one_patient(app, user, patient)
+    changes = {k: v for k, v in details.items() if v not in (None, "")}
+    if not changes:
+        raise ValidationError("say which details to change")
+    before = _patient_view(target)
+    updated = _patient_view(app.patients.update_patient(user, target.id, **changes))
+    changed = {k: {"from": before[k], "to": updated[k]}
+               for k in ("name", "date_of_birth", "phone", "email", "address") if before[k] != updated[k]}
+    result = {"patient": updated["name"], "id": updated["id"], "changed": changed}
+    if not changed:
+        result["note"] = "Nothing changed: these details already had these values."
+    return result
 
 @_tool("patient_clinical_profile",
        "A patient's allergies and medication history. Viewing it is written to the audit log. "

@@ -5,7 +5,10 @@
 Every signed-in user of the Pharmacy Management Software has an **Assistant**: a chat
 window where they ask questions in plain words ("what is running low?", "what is
 blocking this prescription?", "request a refill of my lisinopril") and get answers
-taken from the pharmacy's real data.
+taken from the pharmacy's real data. It can also make changes when asked ("add
+Metformin 850 mg at $0.25", "change the price of paracetamol to 0.12", "remove 3
+damaged warfarin"): they are written to the same database the screens use, so they
+appear on every screen at once.
 
 It is **not one shared chatbot**. Each login gets its own conversation, and the
 assistant behind it can only see and do what that person's account is allowed to. A
@@ -65,16 +68,16 @@ Access is enforced in four layers. Only the first three are security; the fourth
 the model behave well.
 
 **Layer 1: the menu.** Our app already gives every user a set of permissions from their
-role (plus any individual grants or revokes by the owner). Each of the 26 tools is tagged
+role (plus any individual grants or revokes by the owner). Each of the 34 tools is tagged
 with the permission it needs. When a message arrives we send OpenAI only the tools this
 user may use. The model cannot call a tool it was never told exists.
 
 | Signed in as | Tools offered | Examples |
 |---|---|---|
-| Owner, Manager | 12 of 26 | stock alerts, reorder suggestions, purchase orders, suppliers, sales reports, draft a purchase order |
-| Pharmacist | 11 | prescriptions with their clinical alerts, verification queue, patient allergies and history, stock |
-| Technician | 8 | stock, products, patient search, prescriptions, receive a delivery into stock |
-| Cashier | 6 | unpaid orders, receipts, prescription status, product prices |
+| Owner, Manager | 18 of 34 | stock alerts, reorder suggestions, purchase orders, suppliers, sales reports; add and change products, add and remove stock, draft a purchase order, add suppliers and set their prices |
+| Pharmacist | 14 | prescriptions with their clinical alerts, verification queue, patient allergies and history, stock; add and edit patients, fill in empty product details |
+| Technician | 13 | stock, products, patient search, prescriptions; receive a delivery, add and remove stock, add and edit patients, fill in empty product details |
+| Cashier | 7 | unpaid orders, receipts, prescription status, product prices; fill in empty product details |
 | Patient | 6 | own refillable prescriptions, own refill requests, own order tracking, request or cancel own refill |
 
 **Layer 2: a second check when the tool runs.** Even if a tool name were forced through,
@@ -112,25 +115,43 @@ guess the data, and does not say whether it exists.
 ### What it will never do
 
 It never verifies or dispenses a prescription, resolves a clinical alert, approves a
-purchase order, takes a payment, or changes users or permissions. Those
-decisions stay with the people and screens built for them. It also gives no medical
+purchase order, takes a payment, changes users or permissions, records allergies, or
+creates patient logins or passwords. Those decisions stay with the people and screens
+built for them. It also gives no medical
 advice: it reports alerts and records exactly as stored, and sends medical questions to
 the pharmacist.
 
-### The only things it can change (four tools)
+### What it can change (twelve tools)
 
-1. Draft a purchase order. It always starts as "Pending approval"; a manager or owner
-   still decides.
-2. Receive stock (a delivery into a lot). Only users who may receive stock on the screen
-   get this tool (the technician by default; the owner can grant it to others). It never
-   invents a lot number or expiry date: it asks. Expired stock is refused by the same
-   rule as the screen.
-3. Request a refill (a patient, for their own prescription).
-4. Cancel a refill request (a patient, their own).
+Each one calls the same service method as the screen named here, so the same
+permission, validation and audit rules apply:
 
-Before any of these the assistant must say what it is about to do and wait for the user to
-answer "yes". Each change is written to the audit log as `ASSISTANT_ACTION` under the
-user's name, next to the normal audit entry for the action itself.
+| Tool | Same as | Who gets it by default |
+|---|---|---|
+| `add_product` | Products: Add medicine | owner, manager |
+| `update_product` (price, purchase cost, reorder settings, barcode, name...) | Products: Edit | owner, manager; other staff may only fill in details that are still empty |
+| `add_stock`, `remove_stock` | Modify stock | owner, manager, technician |
+| `receive_stock` | Check by Bar Code (manual entry) | technician |
+| `draft_purchase_order` (always "Pending approval") | Reorder suggestions | owner, manager |
+| `add_supplier`, `set_supplier_price` | Suppliers | owner, manager |
+| `add_patient`, `update_patient` (contact details) | Patients | pharmacist, technician |
+| `request_refill`, `cancel_refill` (their own) | Refills | patient |
+
+Before any of these the assistant must say what it is about to do (for a change, the
+current value and the new one) and wait for the user to answer "yes". It never invents a
+price, lot number, expiry date or quantity: it asks. Product changes are sent as a list
+of `{detail, value}` pairs, because a model given many optional arguments tends to fill
+them all with defaults (we saw it send "requires prescription: no, reorder point: 0" with
+a simple price change); with pairs, only what the user asked for can change.
+
+When a task is blocked by product details that were left empty (for example drafting an
+order for a product with no purchase cost), the assistant says which details are missing
+and, if the user may fill them in, offers to do it, just as the screens send the user to
+a form.
+
+Each change is written to the audit log as `ASSISTANT_ACTION` under the user's name, next
+to the normal audit entry for the action itself. The chat marks it with a green
+"Changed:" line, and the same status toast as the screens confirms it was saved.
 
 ## 5. Safety and accountability
 
@@ -158,17 +179,17 @@ user's name, next to the normal audit entry for the action itself.
 
 | File | Role |
 |---|---|
-| `pharmacy/agent/tools.py` | the 26 tools, each tagged with who may use it; the per-user menu; the permission check and audit when a tool runs |
+| `pharmacy/agent/tools.py` | the 34 tools, each tagged with who may use it; the per-user menu; the permission check and audit when a tool runs |
 | `pharmacy/agent/agent.py` | the loop that talks to OpenAI, the rules given to the model, error handling |
 | `pharmacy/agent/config.py` | model name and the `.env` reader |
 | `pharmacy/api/routes.py` | the chat endpoints; per-login conversations; message limits |
 | `pharmacy/web/app.js`, `styles.css` | the Assistant screen |
-| `tests/test_agent.py` | 78 automated tests |
+| `tests/test_agent.py` | 103 automated tests |
 | `Dockerfile`, `.github/workflows/ci-cd.yml` | container image and test, build, deploy pipeline |
 
 ## 7. How it was tested
 
-- **78 automated tests**, run without calling OpenAI (a fake model plays its part): who gets
+- **103 automated tests**, run without calling OpenAI (a fake model plays its part): who gets
   which tools; every tool on the demo data; refused calls; the write tools and their audit
   entries; the loop; the HTTP endpoints, including separate conversations, limits, and
   that no database lock is held while the model thinks. We also broke the permission rules
@@ -203,5 +224,8 @@ Sign in with the one-click demo buttons, open **Assistant**, and ask:
    "yes". Then ask about Omar's allergies (refuses: patients see only their own records).
 4. **Manager Sami:** "What should we reorder?", "Draft an order with MedSupply", answer
    "yes", then "Now approve that order." (refuses: a person must approve).
+   Then "Change the price of paracetamol to 0.12", answer "yes", and open the **Products**
+   tile: the new price is already there. Try "Add Metformin 850 mg, ingredient metformin,
+   $0.25, prescription only" the same way.
 5. **Owner:** open the **Audit log** screen and show the `ASSISTANT_ACTION` entries from
    steps 3 and 4, under the users' own names.

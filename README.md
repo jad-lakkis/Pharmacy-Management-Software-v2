@@ -74,8 +74,11 @@ tests/           test_agent.py            tests for the assistant (no API key ne
 ## AI assistant
 
 Every signed-in user has an **Assistant** tile: a chat that answers questions and
-does a few simple tasks in plain words ("what is running low?", "what is blocking
-the amoxicillin prescription?", "request a refill of my lisinopril"). It is built
+makes changes in plain words ("what is running low?", "what is blocking the
+amoxicillin prescription?", "add Metformin 850 mg at $0.25", "change the price of
+paracetamol to 0.12", "remove 3 damaged warfarin", "request a refill of my
+lisinopril"). Changes go into the same database as the screens, so they show on
+every screen straight away. It is built
 like the [ai-agent](https://github.com/jad-lakkis/ai-agent) project: an OpenAI
 model calls Python **tools** (`pharmacy/agent/tools.py`) in a loop
 (`pharmacy/agent/agent.py`) until it can answer.
@@ -101,13 +104,13 @@ methods as the screens, with that user as the actor, so it can never see or do
 more than the person using it, and everything it does is in the audit log under
 their name.
 
-| Signed in as | The assistant can |
-|---|---|
-| Pharmacist | stock and products; prescriptions with their clinical alerts and what blocks verification; the verification and refill-review queues; patient search; allergies and medication history (each view is audited) |
-| Technician | stock and products; patient search; prescriptions; receive a delivery into stock (after asking for a "yes") |
-| Cashier | dispensed orders waiting for payment; receipts; prescription status; product prices |
-| Manager, Owner | stock and stock alerts; reorder suggestions; purchase orders; suppliers; sales and operations reports; draft purchase orders |
-| Patient | their own refillable prescriptions, refill requests and order tracking; request and cancel their own refills |
+| Signed in as | It can look up | It can change (after a "yes") |
+|---|---|---|
+| Manager, Owner | stock and stock alerts; reorder suggestions; purchase orders; suppliers; sales and operations reports | add products; change any product detail (prices, purchase cost, reorder settings...); add or remove stock; draft purchase orders; add suppliers and set supplier prices |
+| Pharmacist | stock and products; prescriptions with their clinical alerts and what blocks verification; the verification and refill-review queues; patient search; allergies and medication history (each view is audited) | add patients and edit their contact details; fill in empty product details |
+| Technician | stock and products; patient search; prescriptions | receive a delivery; add or remove stock; add patients and edit their contact details; fill in empty product details |
+| Cashier | dispensed orders waiting for payment; receipts; prescription status; product prices | fill in empty product details |
+| Patient | their own refillable prescriptions, refill requests and order tracking | request and cancel their own refills |
 
 Individual permission changes apply at once (revoke a permission and that tool
 disappears). Ask the assistant "what can I do?" to see the list for your account.
@@ -117,15 +120,21 @@ disappears). Ask the assistant "what can I do?" to see the list for your account
 - **Same permissions as the user.** The model is only offered the tools that user
   may use, and each tool call is checked again by the service layer. A cashier's
   assistant cannot read allergies, a patient's cannot see another patient's data.
-- **Four write tools, all low-risk:** draft a purchase order (it always starts
-  as "Pending approval" and a manager or owner still decides), receive a
-  delivery into stock (only for users who may receive stock on the screen, such
-  as the technician), and request or cancel a patient's own refill. The
-  assistant must ask first and wait for a "yes". Each write is audited as
-  `ASSISTANT_ACTION`, next to the normal audit entry (for example `STOCK_RECEIVED`).
+- **Writes go through the screens' own service methods.** Adding a product,
+  changing a price, adding or removing stock, receiving a delivery, adding a
+  patient or supplier: each tool calls the method the matching screen calls, so
+  validation and permission rules are identical (for example, staff who do not
+  manage products may only fill in empty product details, and expired stock is
+  refused). The assistant must say what it will change (old and new value) and
+  wait for a "yes". It never invents a price, lot number or expiry date: it asks.
+  Each write is audited twice: the normal entry (`PRODUCT_UPDATED`,
+  `STOCK_REMOVED`...) and `ASSISTANT_ACTION`, both under the user's name.
+- **Only what the user names is changed.** Product changes are sent as a list
+  of `{detail, value}` pairs, so the model cannot overwrite other details with
+  default values.
 - **It never verifies or dispenses prescriptions, resolves clinical alerts,
-  approves orders, takes payments or changes users.** People do
-  that on the screens. It gives no medical advice; it reports alerts exactly as
+  approves orders, takes payments, changes users, records allergies, or creates
+  patient logins or passwords.** People do that on the screens. It gives no medical advice; it reports alerts exactly as
   stored.
 - **Conversations stay on the server**, one per login, and end when the user signs
   out. The browser never holds the conversation id, so nobody can continue
@@ -155,9 +164,10 @@ python3 -m unittest discover -v
 ```
 
 No API key is needed: a fake client plays the model, like the tool tests in the
-ai-agent repo. They cover who gets which tools, every tool on the demo data, the
-write tools and their audit entries, the loop, and the HTTP API (separate
-conversations, limits, no lock held while waiting).
+ai-agent repo. The 103 tests cover who gets which tools, every tool on the demo
+data, every write tool (its effect on the screens' data, refused input, audit
+entries), the loop, and the HTTP API (separate conversations, limits, no lock
+held while waiting, no chat before a forced password change).
 
 ### Docker and CI/CD
 

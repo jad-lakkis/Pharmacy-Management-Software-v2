@@ -28,6 +28,11 @@ from pharmacy.services import PharmacyApp
 NOW = datetime(2026, 11, 10, 12, tzinfo=timezone.utc)
 
 
+def changes(**details):
+    """update_product's changes argument: one {"detail", "value"} pair per detail."""
+    return [{"detail": k, "value": v} for k, v in details.items()]
+
+
 # --------------------------------------------------------------------------
 # A stand-in for the OpenAI client
 # --------------------------------------------------------------------------
@@ -101,6 +106,15 @@ class DemoCase(unittest.TestCase):
     def audit_actions(self, action):
         return [e for e in self.repos.audit.list() if e.action == action]
 
+    def product(self, name):
+        return next(p for p in self.repos.products.list() if p.name == name)
+
+    def api_get(self, username, path):
+        """Read through the same API the screens use."""
+        api = Api(self.app)
+        _, login = api.handle("POST", "/api/login", body={"username": username, "password": DEMO_ACCOUNTS[username][0]})
+        return api.handle("GET", path, token=login["token"])
+
 
 # --------------------------------------------------------------------------
 # Who gets which tools
@@ -116,7 +130,22 @@ class AccessTests(DemoCase):
         names = self.tool_names("cashier")
         self.assertIn("payable_orders", names)
         self.assertFalse(names & {"patient_clinical_profile", "search_patients", "verification_queue",
-                                  "check_stock", "reorder_suggestions"})
+                                  "check_stock", "reorder_suggestions", "add_product", "add_stock",
+                                  "remove_stock", "add_patient", "set_supplier_price"})
+
+    def test_write_tools_follow_the_screens_each_role_has(self):
+        writes = {name for name, tool in TOOLS.items() if tool.writes}
+        expected = {
+            "owner": {"add_product", "update_product", "add_stock", "remove_stock", "draft_purchase_order",
+                      "add_supplier", "set_supplier_price"},
+            "leila": {"update_product", "add_patient", "update_patient"},
+            "karim": {"update_product", "receive_stock", "add_stock", "remove_stock", "add_patient", "update_patient"},
+            "cashier": {"update_product"},  # staff may fill in empty product details, as on the screens
+            "maya": {"request_refill", "cancel_refill"},
+        }
+        expected["manager"] = expected["owner"]
+        for username, tools in expected.items():
+            self.assertEqual(self.tool_names(username) & writes, tools, username)
 
     def test_manager_and_owner_get_purchasing_but_not_patient_records(self):
         for username in ("manager", "owner"):
@@ -152,7 +181,12 @@ class AccessTests(DemoCase):
     def test_a_patient_cannot_use_staff_tools(self):
         attempts = {"check_stock": {"name": "x"}, "search_patients": {"query": "x"}, "payable_orders": {},
                     "sales_report": {}, "draft_purchase_order": {}, "product_info": {"name": "x"},
-                    "receive_stock": {"name": "x", "lot_number": "A", "expiry_date": "2030-01-01", "quantity": 1}}
+                    "receive_stock": {"name": "x", "lot_number": "A", "expiry_date": "2030-01-01", "quantity": 1},
+                    "update_product": {"name": "warfarin", "changes": changes(selling_price="0")},
+                    "add_product": {"name": "x", "active_ingredients": ["x"], "strength": "1 mg", "selling_price": "1",
+                                    "requires_prescription": True},
+                    "remove_stock": {"name": "warfarin", "quantity": 1, "reason": "x"},
+                    "add_patient": {"first_name": "A", "last_name": "B", "date_of_birth": "2000-01-01"}}
         for name, arguments in attempts.items():
             self.assertIn("not available", self.call("maya", name, **arguments)["error"], name)
 
@@ -166,6 +200,14 @@ class AccessTests(DemoCase):
             (cashier, "draft_purchase_order", {}),
             (cashier, "receive_stock", {"name": "warfarin", "lot_number": "X1", "expiry_date": "2030-01-01", "quantity": 5}),
             (leila, "receive_stock", {"name": "warfarin", "lot_number": "X1", "expiry_date": "2030-01-01", "quantity": 5}),
+            (leila, "add_product", {"name": "X", "active_ingredients": ["x"], "strength": "1 mg", "selling_price": "1",
+                                     "requires_prescription": True}),
+            (leila, "add_stock", {"name": "warfarin", "lot_number": "X1", "expiry_date": "2030-01-01", "quantity": 5}),
+            (leila, "remove_stock", {"name": "warfarin", "quantity": 1, "reason": "Damaged"}),
+            (leila, "set_supplier_price", {"supplier": "MedSupply", "name": "warfarin", "unit_cost": "1"}),
+            (cashier, "add_patient", {"first_name": "A", "last_name": "B", "date_of_birth": "2000-01-01"}),
+            (cashier, "update_patient", {"patient": "Omar Khoury", "phone": "+961 1 000 000"}),
+            (maya, "update_product", {"name": "warfarin", "changes": changes(selling_price="0")}),
             (maya, "payable_orders", {}),
             (leila, "request_refill", {"prescription_id": "RX-1", "pickup_branch": "Main branch"}),
         ]:
@@ -216,6 +258,27 @@ class ToolTests(DemoCase):
         result = self.call("karim", "check_stock", name="AMOX")
         self.assertEqual([m["medicine"] for m in result["medicines"]], ["Amoxicillin 500 mg"])
         self.assertTrue(result["medicines"][0]["lots"])
+
+    def test_check_stock_lists_sellable_lots_first_and_flags_expired_ones(self):
+        lots = self.call("karim", "check_stock", name="amoxicillin")["medicines"][0]["lots"]
+        flags = [lot["expired"] for lot in lots]
+        self.assertEqual(flags, sorted(flags))  # sellable (False) before expired (True)
+        self.assertIn(True, flags)
+        sellable = [lot["expiry_date"] for lot in lots if not lot["expired"]]
+        self.assertEqual(sellable, sorted(sellable))  # soonest expiry leaves the shelf first
+
+    def test_a_product_with_empty_details_is_described_not_a_crash(self):
+        self.app.inventory.add_product(self.users["manager"], "Zinc", None, ["zinc"], "10 mg", None, 30)
+        info = self.call("manager", "product_info", name="zinc")["medicines"][0]
+        self.assertIn("reorder point", info["missing_details"])
+        self.assertIsNone(info["barcode"])
+        self.assertEqual(self.call("karim", "check_stock", name="zinc")["medicines"][0]["on_hand"], 0)
+        rows = self.call("manager", "reorder_suggestions")["suggestions"]
+        zinc = next(r for r in rows if r["medicine"] == "Zinc")
+        self.assertIn("default purchase cost", zinc["missing_details"])
+        self.assertNotIn("error", self.call("karim", "list_stock"))
+        self.assertNotIn("error", self.call("manager", "stock_alerts"))
+        self.assertNotIn("error", self.call("manager", "operations_summary"))
 
     def test_check_stock_unknown_medicine(self):
         self.assertIn("No medicine matches", self.call("karim", "check_stock", name="unobtainium")["error"])
@@ -382,6 +445,185 @@ class WriteToolTests(DemoCase):
         self.app.access.grant_permission(self.users["owner"], self.users["leila"].id, "inventory.receive")
         self.assertIn("receive_stock", self.tool_names("leila"))
         self.assertNotIn("error", self.call("leila", "receive_stock", **self.RECEIVE))
+
+    # ---- products --------------------------------------------------------
+    NEW_PRODUCT = {"name": "Metformin", "active_ingredients": ["metformin"], "strength": "850 mg",
+                   "selling_price": "$0.25", "requires_prescription": True,
+                   "other_details": changes(dosage_form="tablet")}
+
+    def test_a_manager_adds_a_product_and_it_is_in_the_catalogue(self):
+        added = self.call("manager", "add_product", **self.NEW_PRODUCT)
+        self.assertEqual((added["added"]["medicine"], added["added"]["selling_price"]), ("Metformin 850 mg", "$0.25"))
+        self.assertIn("reorder point", added["missing_details"])
+        product = next(p for p in self.app.inventory.list_products(self.users["manager"])
+                       if (p.name, p.strength) == ("Metformin", "850 mg"))
+        self.assertEqual((product.unit_price_cents, product.dosage_form, product.ingredients), (25, "tablet", ["metformin"]))
+        # the Products screen reads the same list
+        status, body = self.api_get("manager", "/api/products")
+        self.assertIn(product.id, [p["id"] for p in body])
+        self.assertEqual([e.details["tool"] for e in self.audit_actions("ASSISTANT_ACTION")], ["add_product"])
+        self.assertEqual(self.audit_actions("PRODUCT_CREATED")[-1].actor_id, self.users["manager"].id)
+
+    def test_the_same_product_is_not_added_twice(self):
+        self.call("manager", "add_product", **self.NEW_PRODUCT)
+        count = len(self.repos.products.list())
+        again = self.call("manager", "add_product", **{**self.NEW_PRODUCT, "name": "metformin"})
+        self.assertIn("already in the catalogue", again["error"])
+        self.assertEqual(len(self.repos.products.list()), count)
+
+    def test_a_bad_new_product_is_refused_and_changes_nothing(self):
+        count, audit = len(self.repos.products.list()), self.repos.audit.count()
+        for label, change in {"price in words": {"selling_price": "cheap"},
+                              "negative price": {"selling_price": "-1"},
+                              "fractions of a cent": {"selling_price": "0.255"},
+                              "bad barcode": {"other_details": changes(barcode="12")},
+                              "prescription neither yes nor no": {"requires_prescription": "maybe"},
+                              "a detail that is not optional": {"other_details": changes(selling_price="1")},
+                              "no ingredients": {"active_ingredients": []}}.items():
+            self.assertIn("error", self.call("manager", "add_product", **{**self.NEW_PRODUCT, **change}), label)
+        self.assertEqual((len(self.repos.products.list()), self.repos.audit.count()), (count, audit))
+
+    def test_a_manager_changes_a_price_and_every_screen_sees_it(self):
+        result = self.call("manager", "update_product", name="paracetamol", changes=changes(selling_price="0.10"))
+        self.assertEqual(result["changed"], {"customer price": {"from": "$0.08", "to": "$0.10"}})
+        self.assertEqual(self.call("cashier", "product_info", name="paracetamol")["medicines"][0]["selling_price"], "$0.10")
+        _, products = self.api_get("cashier", "/api/products")
+        self.assertEqual(next(p for p in products if p["name"] == "Paracetamol")["unit_price_cents"], 10)
+        updated = self.audit_actions("PRODUCT_UPDATED")[-1]
+        self.assertEqual((updated.actor_id, updated.details["changed"]["unit_price_cents"]),
+                         (self.users["manager"].id, [8, 10]))
+        self.assertTrue(self.app.audit.verify_chain(self.users["owner"])["valid"])
+
+    def test_several_product_details_change_at_once(self):
+        result = self.call("owner", "update_product", name="warfarin", changes=changes(purchase_cost="0.05", reorder_point=40,
+                           lead_time_days=3, requires_prescription=True))
+        self.assertEqual(set(result["changed"]), {"default purchase cost", "reorder point", "supplier lead time"})
+        product = self.product("Warfarin")
+        self.assertEqual((product.unit_cost_cents, product.reorder_point, product.lead_time_days), (5, 40, 3))
+
+    def test_only_the_details_named_in_changes_are_touched(self):
+        before = self.product("Paracetamol")
+        kept = (before.requires_prescription, before.reorder_point, before.safety_stock, before.max_daily_quantity)
+        self.call("manager", "update_product", name="paracetamol", changes=changes(selling_price="0.12"))
+        after = self.product("Paracetamol")
+        self.assertEqual(after.unit_price_cents, 12)
+        self.assertEqual((after.requires_prescription, after.reorder_point, after.safety_stock, after.max_daily_quantity), kept)
+
+    def test_bad_changes_are_refused_and_change_nothing(self):
+        audit = self.repos.audit.count()
+        for label, pairs in {"unknown detail": changes(colour="red"),
+                             "same detail twice": changes(selling_price="1") + changes(selling_price="2"),
+                             "not a list": {"selling_price": "1"},
+                             "yes or no": changes(requires_prescription="perhaps"),
+                             "not a number": changes(reorder_point="lots")}.items():
+            self.assertIn("error", self.call("manager", "update_product", name="paracetamol", changes=pairs), label)
+        self.assertEqual(self.repos.audit.count(), audit)
+        self.assertEqual(self.product("Paracetamol").unit_price_cents, 8)
+
+    def test_staff_who_do_not_manage_products_may_only_fill_in_empty_details(self):
+        self.app.inventory.add_product(self.users["manager"], "Zinc", None, ["zinc"], "10 mg", None, 30)
+        refused = self.call("karim", "update_product", name="paracetamol", changes=changes(selling_price="1"))
+        self.assertIn("only fill in missing details", refused["error"])
+        filled = self.call("karim", "update_product", name="zinc", changes=changes(dosage_form="tablet"))
+        self.assertEqual(filled["changed"], {"dosage form": {"from": None, "to": "tablet"}})
+        self.assertIn("only fill in missing details", self.call("cashier", "update_product", name="zinc", changes=changes(dosage_form="syrup"))["error"])
+
+    def test_product_info_says_what_this_user_may_change(self):
+        self.assertEqual(self.call("manager", "product_info", name="aspirin")["medicines"][0]["this_user_may_change"],
+                         "any detail")
+        self.assertIn("only details that are still empty",
+                      self.call("cashier", "product_info", name="aspirin")["medicines"][0]["this_user_may_change"])
+
+    def test_setting_a_value_it_already_has_says_nothing_changed(self):
+        result = self.call("manager", "update_product", name="paracetamol", changes=changes(selling_price="0.08"))
+        self.assertEqual(result["changed"], {})
+        self.assertIn("already had these values", result["note"])
+
+    def test_an_update_without_changes_is_refused(self):
+        self.assertIn("say what to change", self.call("manager", "update_product", name="warfarin", changes=[])["error"])
+        self.assertIn("Missing required", self.call("manager", "update_product", name="warfarin")["error"])
+        self.assertEqual(self.audit_actions("ASSISTANT_ACTION"), [])
+
+    def test_a_task_blocked_by_missing_details_says_which_and_offers_to_fill_them(self):
+        self.app.inventory.add_product(self.users["manager"], "Zinc", None, ["zinc"], "10 mg", None, 30)
+        result = self.call("manager", "draft_purchase_order", product_names=["zinc"])
+        self.assertIn("missing", result["error"])
+        self.assertIn("reorder point", result["missing_details"])
+        self.assertIn("update_product", result["next_step"])
+        filled = self.call("manager", "update_product", name="zinc", changes=changes(purchase_cost="0.10", reorder_point=20,
+                           safety_stock=5, lead_time_days=4))
+        self.assertEqual(filled["missing_details"], ["barcode (GTIN)", "dosage form"])
+        self.assertNotIn("missing_details", self.call("manager", "draft_purchase_order", product_names=["zinc"]))
+
+    # ---- stock (Modify stock) ------------------------------------------------
+    def test_adding_and_removing_stock_matches_the_modify_stock_screen(self):
+        before = self.call("manager", "check_stock", name="warfarin")["medicines"][0]["on_hand"]
+        added = self.call("manager", "add_stock", name="warfarin", lot_number="FOUND-1", expiry_date="2029-03-31",
+                          quantity=12, note="found in the back room")
+        self.assertEqual(added["units_on_hand_now"], before + 12)
+        removed = self.call("manager", "remove_stock", name="warfarin", quantity=3, reason="Damaged", lot_number="found-1")
+        self.assertEqual(removed["removed"]["from_lots"], [{"lot_number": "FOUND-1", "units": 3}])
+        self.assertEqual(removed["sellable_units_left"], before + 9)
+        self.assertEqual([a.action for a in self.repos.audit.list()[-4:]],
+                         ["STOCK_ADDED", "ASSISTANT_ACTION", "STOCK_REMOVED", "ASSISTANT_ACTION"])
+        _, rows = self.api_get("manager", "/api/stock-adjust")
+        lot = next(l for r in rows if r["product"]["name"] == "Warfarin" for l in r["lots"] if l["lot_number"] == "FOUND-1")
+        self.assertEqual(lot["quantity_on_hand"], 9)
+
+    def test_removing_without_a_lot_takes_the_soonest_expiry_first(self):
+        lots = [l for l in self.call("karim", "check_stock", name="lisinopril")["medicines"][0]["lots"] if not l["expired"]]
+        removed = self.call("karim", "remove_stock", name="lisinopril", quantity=1, reason="Count correction")
+        self.assertEqual(removed["removed"]["from_lots"][0]["lot_number"], lots[0]["lot_number"])
+
+    def test_expired_stock_can_be_removed_from_its_lot(self):
+        result = self.call("manager", "remove_stock", name="amoxicillin", quantity=1, reason="Expired", lot_number="AMX2399")
+        self.assertEqual(result["removed"]["from_lots"], [{"lot_number": "AMX2399", "units": 1}])
+
+    def test_bad_stock_changes_are_refused_and_change_nothing(self):
+        movements, audit = len(self.repos.movements.list()), self.repos.audit.count()
+        for label, (tool, arguments) in {
+            "more than on hand": ("remove_stock", {"name": "warfarin", "quantity": 100000, "reason": "x"}),
+            "unknown lot": ("remove_stock", {"name": "warfarin", "quantity": 1, "reason": "x", "lot_number": "NOPE"}),
+            "no reason": ("remove_stock", {"name": "warfarin", "quantity": 1, "reason": "  "}),
+            "expired stock added": ("add_stock", {"name": "warfarin", "lot_number": "OLD", "expiry_date": "2020-01-01", "quantity": 1}),
+            "zero units": ("add_stock", {"name": "warfarin", "lot_number": "Z", "expiry_date": "2030-01-01", "quantity": 0}),
+        }.items():
+            self.assertIn("error", self.call("manager", tool, **arguments), label)
+        self.assertEqual((len(self.repos.movements.list()), self.repos.audit.count()), (movements, audit))
+
+    # ---- suppliers ---------------------------------------------------------
+    def test_a_manager_adds_a_supplier_and_sets_its_price(self):
+        self.call("manager", "add_supplier", name="PharmaLink", phone="+961 1 222 333")
+        result = self.call("manager", "set_supplier_price", supplier="pharmalink", name="warfarin", unit_cost="0.04")
+        self.assertEqual(result["unit_cost"], {"from": None, "to": "$0.04"})
+        listed = self.call("manager", "list_suppliers")["suppliers"]
+        link = next(s for s in listed if s["name"] == "PharmaLink")
+        self.assertEqual(link["price_list"], [{"medicine": "Warfarin", "unit_cost": "$0.04"}])
+        changed = self.call("manager", "set_supplier_price", supplier="PharmaLink", name="warfarin", unit_cost="0.05")
+        self.assertEqual(changed["unit_cost"], {"from": "$0.04", "to": "$0.05"})
+
+    def test_a_supplier_name_is_not_added_twice(self):
+        self.assertIn("already exists", self.call("manager", "add_supplier", name="MedSupply SARL")["error"])
+
+    # ---- patients ----------------------------------------------------------
+    def test_a_pharmacist_adds_a_patient_and_a_technician_updates_their_phone(self):
+        added = self.call("leila", "add_patient", first_name="Sara", last_name="Nasser", date_of_birth="1990-04-02")["added"]
+        self.assertEqual(self.call("karim", "search_patients", query="nasser")["patients"][0]["id"], added["id"])
+        changed = self.call("karim", "update_patient", patient=added["id"], phone="+961 3 999 888")
+        self.assertEqual(changed["changed"], {"phone": {"from": None, "to": "+961 3 999 888"}})
+        self.assertEqual(self.repos.patients.get(added["id"]).phone, "+961 3 999 888")
+        self.assertIn("already exists", self.call("leila", "add_patient", first_name="Sara", last_name="Nasser",
+                                                   date_of_birth="1990-04-02")["error"])
+
+    def test_writes_happen_only_once_the_tool_is_called_and_are_undone_on_error(self):
+        """A write that fails half way leaves nothing behind (each tool runs in its own transaction)."""
+        audit = self.repos.audit.count()
+        with mock.patch.object(self.app.audit, "record", side_effect=[None, RuntimeError("disk full")]), \
+                self.assertLogs("pharmacy.agent", level="ERROR"):
+            result = self.call("manager", "update_product", name="paracetamol", changes=changes(selling_price="0.50"))
+        self.assertIn("went wrong", result["error"])
+        self.assertEqual(self.product("Paracetamol").unit_price_cents, 8)
+        self.assertEqual(self.repos.audit.count(), audit)
 
     def test_a_patient_requests_and_cancels_their_own_refill(self):
         options = self.call("maya", "my_refillable_prescriptions")["prescriptions"]
@@ -611,6 +853,33 @@ class ApiTests(DemoCase):
         self.assertEqual(status, 200)
         self.assertEqual(body["tools_used"], [{"name": "search_patients", "ok": False, "writes": False}])
         self.assertIn("not available", client.requests[1]["input"][0]["output"])
+
+    def test_someone_who_must_change_their_password_cannot_use_the_assistant_first(self):
+        self.app.access.reset_password(self.users["owner"], self.users["leila"].id, "temporary-pass-1")
+        client = FakeClient(text_reply("hi"))
+        api = Api(self.app, agent_client=client)
+        _, login = api.handle("POST", "/api/login", body={"username": "leila", "password": "temporary-pass-1"})
+        token = login["token"]
+        for method, path in (("POST", "/api/agent/chat"), ("GET", "/api/agent/history"), ("GET", "/api/agent/status")):
+            status, body = api.handle(method, path, body={"message": "hi"}, token=token)
+            self.assertEqual((status, body["type"]), (403, "PasswordChangeRequired"), path)
+        self.assertEqual(client.requests, [])  # nothing reached the model
+        api.handle("POST", "/api/me/password", body={"current_password": "temporary-pass-1",
+                                                       "new_password": "my-own-pass-2"}, token=token)
+        self.assertEqual(self.chat(api, token)[0], 200)
+
+    def test_a_change_made_in_the_chat_is_saved_and_marked_in_the_history(self):
+        client = FakeClient(
+            tool_reply(("update_product", {"name": "paracetamol", "changes": changes(selling_price="0.12")})),
+            text_reply("Done: paracetamol now costs $0.12."))
+        api = Api(self.app, agent_client=client)
+        token = self.login(api, "manager")
+        status, body = self.chat(api, token, "yes")
+        self.assertEqual(body["tools_used"], [{"name": "update_product", "ok": True, "writes": True}])
+        _, history = api.handle("GET", "/api/agent/history", token=token)
+        self.assertEqual(history["messages"][-1]["tools"], [{"name": "update_product", "ok": True, "writes": True}])
+        _, products = api.handle("GET", "/api/products", token=token)  # what the Products screen shows
+        self.assertEqual(next(p for p in products if p["name"] == "Paracetamol")["unit_price_cents"], 12)
 
     def test_logout_ends_the_conversation(self):
         api = Api(self.app, agent_client=FakeClient(text_reply("a", response_id="r1"), text_reply("b", response_id="r2")))
