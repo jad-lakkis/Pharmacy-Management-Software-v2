@@ -1,0 +1,3 @@
+# The pharmacy app itself needs nothing beyond the Python standard library.
+# This one package is only for the AI assistant (pharmacy/agent); without it the app runs as before.
+openai>=2.0

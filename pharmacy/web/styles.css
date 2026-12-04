@@ -111,6 +111,31 @@ summary { cursor: pointer; }
 .stock-settings { margin-bottom: 14px; }
 .stock-settings > .product-fields { margin-top: 8px; }
 
+/* Assistant */
+.chat-head { display: flex; align-items: center; gap: 12px; }
+.chat-head h2 { margin: 0; }
+.chat-head .spacer { flex: 1; }
+.chat-log {
+  display: flex; flex-direction: column; gap: 10px;
+  min-height: 260px; max-height: 58vh; overflow-y: auto;
+  padding: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius);
+}
+.bubble { max-width: min(46rem, 94%); padding: 9px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow-wrap: anywhere; }
+.bubble.user { align-self: flex-end; background: var(--accent-soft); border-color: var(--accent); }
+.bubble.assistant { align-self: flex-start; }
+.bubble.error { align-self: flex-start; background: var(--high-bg); border-color: var(--high); color: var(--high); }
+.bubble.restricted { background: var(--moderate-bg); border-color: var(--moderate); }
+.bubble.pending { color: var(--muted); font-style: italic; }
+.bubble p { margin: 0; }
+.bubble p + p, .bubble p + ul, .bubble ul + p { margin-top: 6px; }
+.bubble ul { margin: 0; padding-left: 20px; }
+.bubble .used { margin-top: 6px; font-size: 12px; color: var(--muted); }
+.bubble .used.changed { color: var(--low); font-weight: 600; }
+.chat-form { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; margin-top: 12px; }
+.chat-form textarea { min-height: 44px; resize: vertical; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.chips button { border-radius: 16px; font-size: 13px; }
+
 /* Data */
 .table-wrap { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-size: 14px; }
